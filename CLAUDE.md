@@ -67,8 +67,12 @@ path is passed as the `dirconf` CLI arg. `dataflow` reads, from `dirconf`:
   `filegroups/<datatype>/<filegroup>/*.yaml` for `processed` (shared across sites). Each `.yaml` is
   one filetype; all `.yaml`s under the resolved folder are loaded by `get_conf_filetypes`.
 - `units.yaml` — unit naming-convention mapping: maps a raw unit (key) to a canonical unit (value),
-  or `false` to keep the key unchanged. **Units not present as a key are dropped** (set to
-  `-not-defined-` and not uploaded).
+  or `false` to keep the key unchanged. The unit looked up is the variable's `units:` from the
+  filetype config, or, if that is `false`, the unit from the file header (`-not-given-` for files
+  without a units row). **Units not present as a key get `units=-not-defined-` and are still
+  uploaded** (the comment in `units.yaml` says "ignored", which is not true; whether to skip them is
+  still open, issue #14). Reports `3-4_*`/`3-5_*` of each run and `dataflow.local_run.units_report`
+  (`common/unitsreport.py`) list them.
 - `dirs.yaml` — base source dirs keyed by `<datatype>_<access>` (e.g. `raw_server`, `raw_mount`,
   `processed_local`), output dirs (`out_dataflow`, `out_dataflow_mount`), and per-site subfolder
   names (e.g. `ch-dav: CH-DAV_Davos`). The full source path is `<datatype>_<access>` base +
@@ -139,7 +143,12 @@ whole job). Stages:
 
 - **DB tags**: the module-level `tags` list in `main.py` is the authoritative set of InfluxDB tag
   columns (site, varname, units, hpos/vpos/repl positions, freq, gain, offset, etc.). `field` is the
-  InfluxDB `_field`, `measurement` is `_measurement`.
+  InfluxDB `_field`, `measurement` is `_measurement`. A series is identified by measurement + all
+  tags + field, so **any tag value that changes between two uploads of the same data creates a second
+  series** with the same timestamps instead of overwriting. Keep tag values stable: `freq` uses the
+  detected time resolution but falls back to `data_raw_freq` when detection fails (`_detect_frequency`,
+  `freq_tag`); provenance tags (`config_filetype`, `data_version`, `gain`, `offset`, `raw_units`,
+  `filegroup`) intentionally create new series when they change. Never add or remove tags casually.
 
 - **Special formats** (`filetypeconf['data_special_format']`), handled in `_format_special_formats`:
   - `-ICOSSEQ-` (`special_format_icosseq.py`) — pivots rows-at-different-heights into one column per

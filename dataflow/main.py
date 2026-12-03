@@ -36,7 +36,7 @@ try:
     from .filetypereader.funcs import get_conf_filetypes, read_configfile, remove_unnamed_cols, \
         rename_unnamed_units, add_units_row, remove_index_duplicates, sort_timestamp, sanitize_data, \
         remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols
-    from .common import logger, cli
+    from .common import logger, cli, unitsreport
     from .common.times import make_run_id, DetectFrequency, add_timezone_to_timestamp
     from .rawfuncs import ch_cha, ch_fru, common
     from .filetypereader.special_format_alternating import special_format_alternating
@@ -48,7 +48,7 @@ except ImportError:
     from dataflow.filetypereader.funcs import get_conf_filetypes, read_configfile, remove_unnamed_cols, \
         rename_unnamed_units, add_units_row, remove_index_duplicates, sort_timestamp, sanitize_data, \
         remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols
-    from common import logger, cli
+    from common import logger, cli, unitsreport
     from common.times import make_run_id, DetectFrequency, add_timezone_to_timestamp
     from rawfuncs import ch_cha, ch_fru, common
     from filetypereader.special_format_alternating import special_format_alternating
@@ -169,8 +169,10 @@ class DataFlow:
 
         # Counts for the run summary, filled by _varscanner
         self.stats = dict(files_done=0, files_skipped=0, files_failed=0, files_not_processed=0,
-                          uploaded=0, empty=0, not_greenlit=0, units_undefined=set(), freq_mismatch=0)
+                          uploaded=0, empty=0, not_greenlit=0, freq_mismatch=0)
         self.failed_files = []  # (filepath, error) for files that raised an error
+        self.units_missing = []  # One record per variable and file with units not in units.yaml
+        self.units_missing_per_unit = pd.DataFrame()  # Report 3-4, filled in _store_info_csv
 
         # Database writes, filled by the write callbacks (they run in a background thread)
         self._write_lock = threading.Lock()
@@ -490,7 +492,6 @@ class DataFlow:
         st['uploaded'] += s['uploaded']
         st['empty'] += s['empty']
         st['not_greenlit'] += s['not_greenlit']
-        st['units_undefined'].update(s['units_undefined'])
         st['freq_mismatch'] += 1 if s['freq_mismatch'] else 0  # Count files, not dataframes
 
         if s['rows'] == 0:
@@ -537,6 +538,15 @@ class DataFlow:
             outfile = self.dir_out_run / f"3-3_{self.run_id}_varscanner_vars_not_greenlit.csv"
             self.varscanner_df.loc[self.varscanner_df['greenlit'] == False, :].to_csv(outfile, index=False)
 
+        # Variables with units that are not in units.yaml (only written if there are any):
+        # 3-4 one row per unit (to decide unit by unit), 3-5 one row per variable
+        if self.units_missing:
+            per_var = unitsreport.per_var_table(self.units_missing)
+            self.units_missing_per_unit = unitsreport.per_unit_table(per_var)
+            self.units_missing_per_unit.to_csv(self.dir_out_run / f"3-4_{self.run_id}_units_missing.csv",
+                                               index=False)
+            per_var.to_csv(self.dir_out_run / f"3-5_{self.run_id}_units_missing_vars.csv", index=False)
+
     def _set_data_raw_freq(self, filetypeconf, df_ix) -> str:
         data_raw_freq = filetypeconf['data_raw_freq']
         if isinstance(data_raw_freq, str):
@@ -562,7 +572,7 @@ class DataFlow:
         """Upload all variables of all dataframes of one file, return counts for the logs"""
 
         filestats = dict(rows=0, first=None, last=None, freqs=[], freq_mismatch=[],
-                         uploaded=0, empty=0, not_greenlit=0, rawfunc=0, units_undefined=set())
+                         uploaded=0, empty=0, not_greenlit=0, rawfunc=0)
 
         # Format data collection, for each df in list
         for df_ix, df in enumerate(file_df):
@@ -595,6 +605,7 @@ class DataFlow:
                 'freqfrom_progressive': detected_freqs['freqfrom_progressive'],
                 'freq_config': data_raw_freq,
                 'freq_match': detected_freqs['freq_match'],
+                'freq_tag': detected_freqs['freq_tag'],
                 'firstdate': str(df.index[0]),
                 'lastdate': str(df.index[-1]),
                 'n_datarows': len(df.index),
@@ -613,14 +624,16 @@ class DataFlow:
             filestats['rows'] += len(df.index)
             filestats['first'] = df.index[0] if filestats['first'] is None else min(filestats['first'], df.index[0])
             filestats['last'] = df.index[-1] if filestats['last'] is None else max(filestats['last'], df.index[-1])
-            filestats['freqs'].append(detected_freqs['freq_detected'])
-            if detected_freqs['freq_match'] is False:
+            filestats['freqs'].append(detected_freqs['freq_tag'])
+            # Warn only when detection found a different, real time resolution. Too few rows
+            # for a detection ('irregular') is normal for short files, see _detect_frequency.
+            if detected_freqs['freq_match'] is False and not detected_freqs['freq_unstable']:
                 filestats['freq_mismatch'].append((detected_freqs['freq_detected'], data_raw_freq))
             self.log.debug(f"{ftag} Dataframe #{df_ix + 1} of {len(file_df)}: {len(df.index)} rows, "
                            f"{len(df.columns)} columns, {df.index[0]} .. {df.index[-1]}, "
                            f"time resolution detected {detected_freqs['freq_detected']} "
-                           f"(config {data_raw_freq}), special format {filetypeconf['data_special_format']}, "
-                           f"missed ids {missed_ids}")
+                           f"(config {data_raw_freq}, tag freq={detected_freqs['freq_tag']}), "
+                           f"special format {filetypeconf['data_special_format']}, missed ids {missed_ids}")
 
             # Add timezone info
             if not df.index.tzinfo:
@@ -673,7 +686,7 @@ class DataFlow:
                     config_filetype=config_filetype,
                     to_bucket=db_bucket,
                     data_raw_freq=data_raw_freq,
-                    freq=cur_filedata_details['freq_detected'],
+                    freq=cur_filedata_details['freq_tag'],  # Stable value, see _detect_frequency
                     first_date=df[var].index[0],
                     last_date=df[var].index[-1]
                 )
@@ -741,7 +754,16 @@ class DataFlow:
                                    f"{newvar['field']} [{newvar['units']}] measurement={newvar['measurement']} "
                                    f"n={len(var_df)} bucket={newvar['db_bucket']}")
                     if newvar['units'] == '-not-defined-':
-                        filestats['units_undefined'].add(f"{newvar['field']} ({newvar['raw_units']})")
+                        # For reports 3-4 and 3-5: which unit is missing in units.yaml, and where
+                        # it comes from (filetype config or file header)
+                        _unit, _source = unitsreport.missing_unit_of_var(
+                            data_vars=data_vars, raw_varname=newvar['raw_varname'], raw_units=newvar['raw_units'])
+                        self.units_missing.append(dict(
+                            site=self.site, datatype=self.datatype, filegroup=self.filegroup,
+                            filetype=config_filetype, raw_varname=newvar['raw_varname'], field=newvar['field'],
+                            measurement=newvar['measurement'], unit=_unit, source=_source, filename=filename,
+                            first_date=var_df.index[0] if len(var_df) else None,
+                            last_date=var_df.index[-1] if len(var_df) else None))
 
                     if self.ingest:
                         # Write to db. Each row of var_df is one point (one line of line
@@ -1049,7 +1071,19 @@ class DataFlow:
             freqfrom_full = f.freqfrom_full
             freqfrom_timedelta = f.freqfrom_timedelta
             freqfrom_progressive = f.freqfrom_progressive
+
+        # Value of the 'freq' tag in the database. It must be the same for every upload of
+        # the same data, otherwise InfluxDB stores a second series with the same timestamps
+        # (issue #14). Detection fails for short files (e.g. a logger file uploaded by cron
+        # while it has only a few rows: 'irregular' or '-only-single-record-'), so then
+        # the time resolution from the filetype config is used. None: the detection methods
+        # disagreed.
+        freq_unstable = freq_detected in (None, 'irregular', '-only-single-record-')
+        freq_tag = data_raw_freq if freq_unstable else freq_detected
+
         return {'freq_detected': freq_detected,
+                'freq_tag': freq_tag,
+                'freq_unstable': freq_unstable,
                 'freq_match': freq_match,
                 'freqfrom_full': freqfrom_full,
                 'freqfrom_timedelta': freqfrom_timedelta,
@@ -1575,12 +1609,11 @@ class DataFlow:
             if st['not_greenlit']:
                 _vars.append(f"{st['not_greenlit']} not in config (see 3-3_*.csv)")
             self.log.info(f"  variables: {', '.join(_vars)}")
-        if st['units_undefined']:
-            _names = sorted(st['units_undefined'])
-            _shown = ", ".join(_names[:10]) + (f", ... ({len(_names)} in total)" if len(_names) > 10 else "")
-            _n = f"{len(_names)} variable has" if len(_names) == 1 else f"{len(_names)} variables have"
-            self.log.warning(f"{_n} units that are not in units.yaml and "
-                             f"get units '-not-defined-': {_shown}")
+        _lines = unitsreport.summary_lines(self.units_missing_per_unit)
+        if _lines:
+            self.log.warning(f"{_lines[0]} see 3-4_*_units_missing.csv")
+            for _line in _lines[1:]:
+                self.log.warning(_line)
         if st['freq_mismatch']:
             _n = "1 file has" if st['freq_mismatch'] == 1 else f"{st['freq_mismatch']} files have"
             self.log.warning(f"{_n} a time resolution that differs from the filetype config "

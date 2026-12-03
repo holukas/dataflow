@@ -81,6 +81,38 @@ always 0 (in `dataflow.main`, `dataflow.common.logger`, `dataflow.local_run.call
 - Removed the unused dependencies `flask` and `wcmatch`. `jinja2` (before installed via flask) is
   now listed directly, it is only used by `dataflow.pagebuilder`.
 
+### Stable `freq` tag, report of units missing in `units.yaml`
+
+In InfluxDB a point is identified by measurement, tags, field and time. A tag value that changes
+between two uploads of the same data creates a second series with the same timestamps
+([#14](https://github.com/holukas/dataflow/issues/14)).
+
+- **`freq` tag:** the time resolution detected from the data is still used, except when the
+  detection fails: short files (e.g. a logger file uploaded by cron while it has only a few rows)
+  got `irregular` or `-only-single-record-`, and the same data uploaded later as a complete file got
+  e.g. `10min`. In these cases, and when the detection methods disagree, the `freq` tag is now the
+  time resolution from the filetype config (`data_raw_freq`). Complete files keep the same `freq`
+  as before, so their series do not change. The detected value is still in report `2-0_*` (new
+  column `freq_tag` with the value used as tag). The warning about a time resolution that differs
+  from the config is now only shown when the detection found a different regular time resolution,
+  not for short files.
+- **Units missing in `units.yaml`:** a unit that is not a key in `units.yaml` gets
+  `units=-not-defined-` and is still uploaded (the upload behavior is unchanged for now). Each run,
+  also a dry run (`ingest=False`), now writes two reports when this happens:
+  `3-4_<run_id>_units_missing.csv` (one row per unit: source of the unit, i.e. filetype config or
+  file header, number of variables, all variable names, sites, filegroups, filetypes, measurements,
+  period, an example file and what to fix) and `3-5_<run_id>_units_missing_vars.csv` (one row per
+  variable). The console summary lists the missing units with the number of variables.
+- **New helper `dataflow.local_run.units_report`**: combines the `3-5_*` reports of all runs below
+  the runs folder into one table per unit and one per variable, and checks the `units:` of all
+  filetype configs against `units.yaml` without reading data files:
+  `uv run python -m dataflow.local_run.units_report --dirconf F:\dev\poet\configs`. On the configs
+  of today it finds 15 units for 787 variables that are not in `units.yaml` (e.g. `g s-1`, `um`,
+  `m3 m-3`, the placeholder `XXX`, and `umol m-2 s-2` for PPFD, probably a typo).
+- The other provenance tags (`config_filetype`, `data_version`, `gain`, `offset`, `raw_units`,
+  `filegroup`) stay tags: renaming a filetype or changing a gain or offset creates a new series by
+  design (documented in CLAUDE.md).
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -93,8 +125,9 @@ High:
 - [#12](https://github.com/holukas/dataflow/issues/12) (rest) The `ValueError` retry in
   `FileTypeReader._readfile` replaces the configured `data_skiprows`; `_build_timestamp` has no
   `errors='coerce'` (such files now fail alone instead of stopping the run)
-- [#14](https://github.com/holukas/dataflow/issues/14) Unstable tag values (`freq`, `units`) create
-  duplicate series instead of overwriting
+- [#14](https://github.com/holukas/dataflow/issues/14) (rest) Units missing in `units.yaml`: decide
+  after a scan run with the new units report whether such variables are skipped; then fix
+  `units.yaml` and clean up the existing `-not-defined-` series in the database
 
 Medium:
 

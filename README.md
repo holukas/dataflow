@@ -238,3 +238,38 @@ This example executes the script on a Windows computer using the CLI.
   a local Windows folder.
 - `-y 2023` means that only data for the year 2023 are considered (i.e., searched and uploaded to the database)
 - `-n 10` means that of all files found, only the newest 10 files are considered
+
+## Exit codes
+
+The `dataflow` CLI ends with an exit code that cron and scripts can check:
+
+| Code | Meaning |
+|---|---|
+| `0` | All files were processed (skipped files, e.g. 0 bytes, are not errors) |
+| `1` | The run could not start (missing config or source folder, site not in `dirs.yaml`, Windows path on Linux) or crashed |
+| `2` | The run finished, but files failed (report `4-0_*_failed_files.csv`) or database writes failed |
+
+## Checking units before uploading (scan run)
+
+A unit that is not a key in `units.yaml` is uploaded with `units=-not-defined-`. When the unit is
+added to `units.yaml` later, a new upload creates a second series next to the `-not-defined-` one.
+To find such units before uploading:
+
+1. Run a scan without upload: `local_run.py` with `INGEST = False` for the sites and filegroups to
+   check. Each run writes `3-4_*_units_missing.csv` (one row per unit) and
+   `3-5_*_units_missing_vars.csv` (one row per variable) if units are missing.
+2. Combine all runs and check the configs:
+
+   ```
+   uv run python -m dataflow.local_run.units_report --dirconf F:\dev\poet\configs
+   ```
+
+   This reads all `3-5_*` reports below the runs folder (`out_dataflow` from `dirs.yaml` + `runs`,
+   or `--runs <folder>`), checks the `units:` of all filetype configs against `units.yaml` (without
+   reading data files), prints the units with the most variables first and writes four CSV files
+   (`units_missing_scanned_per_unit/per_var.csv`, `units_missing_configs_per_unit/per_var.csv`) to
+   `<runs>/units_report_<date-time>` (or `--out <folder>`).
+
+The column `source` says where to fix a unit: `config` = `units:` in the filetype YAML (fix it there
+or add the unit to `units.yaml`), `file header` = the unit comes from the data file (add it to
+`units.yaml`).
