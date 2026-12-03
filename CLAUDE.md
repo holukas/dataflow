@@ -153,8 +153,8 @@ whole job). Stages:
      warnings, collected in `FileScanner.unreadable` and end the run with exit code 2.
 
 3. **VarScanner** (`DataFlow._varscanner`) — for each matched file: read it via `FileTypeReader`,
-   format/clean it, then loop over its columns building one tagged DataFrame per variable and
-   writing to InfluxDB via the batching `write_api`. Produces CSV reports `2-0_*` (per-file data
+   format/clean it, then loop over its columns building the line protocol of each variable
+   (`_line_protocol`) and writing it to InfluxDB via the batching `write_api`. Produces CSV reports `2-0_*` (per-file data
    details) and `3-*` (per-variable info, unique vars, vars not "greenlit").
 
 4. **FileTypeReader** (`dataflow/filetypereader/filetypereader.py`) — wraps `pd.read_csv`. Tries the
@@ -244,7 +244,15 @@ whole job). Stages:
 - **Per-variable loop performance**: collect report rows in lists (`_varscanner_rows`,
   `_filedata_details_rows`) and build the DataFrames once in `_store_info_csv`; never grow a
   DataFrame with `pd.concat` per row. Keep `multiply(gain)`/`add(offset)` even for 1/0: they make
-  the uploaded field float64, and a different field type in InfluxDB would conflict.
+  the uploaded field float64, and a different field type in InfluxDB would conflict. Each variable
+  is a series (no copy of the frame) and is written as a list of line-protocol strings built by
+  `_line_protocol` (module level in `main.py`), not as a DataFrame with tag columns. Its output
+  must stay **byte for byte** what influxdb-client's `DataframeSerializer` builds from the old
+  DataFrame (tags sorted by key, the client's escape tables, `''` tag written as `nan`, NaN/None
+  tag left out, `str()` of the value, seconds cut like `int(ns / 1e9)`): when changing it, or
+  when updating influxdb-client, compare with `data_frame_to_list_of_points` (as
+  `_line_protocol_client` calls it) on real files and edge cases. One line = one write-api item =
+  one point, which `points_sent` and `_count_points` rely on.
 
 - **PageBuilder** (`dataflow/pagebuilder/`): Jinja2-based HTML report generation (filescanner/
   varscanner tables). Currently **not wired into the run** — the call sites in `main.py` are commented
