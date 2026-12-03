@@ -33,7 +33,9 @@ def calc_swc_from_sdp(series, depth):
              'V_d': .0451,  # mV
              'W_d': .558}  # g
     else:
-        print('(!)SWC calculation is not yet defined for depth >1.2m...')
+        # Before: a print() and then a KeyError on the empty constants (issue #21)
+        raise ValueError(f"calc_swc for CH-FRU is not defined for depths below 1.2 m "
+                         f"(variable {series.name[0]}, depth {depth} m)")
 
     # Calculations
     e_w_sqr = 1.07 + 6.4 * c['V_w'] - 6.4 * c['V_w'] ** 2 + 4.7 * c['V_w'] ** 3

@@ -889,8 +889,9 @@ class DataFlow:
                 newdata_df, newdata_vars = self._execute_rawfuncs(
                     rawfunc_df=rawfunc_df,
                     data_vars=data_vars)
+                _new = newdata_df.columns.tolist() if newdata_df is not None else []
                 self.log.debug(f"Executed rawfuncs on columns {rawfunc_cols}, "
-                               f"new or corrected columns: {newdata_df.columns.tolist()}")
+                               f"new or corrected columns: {_new}")
         return newdata_df, newdata_vars
 
     def create_varentry(self, rawvar, data_vars, filetypeconf, config_filetype, to_bucket,
@@ -1352,7 +1353,7 @@ class DataFlow:
                 new_gain = float(rawfunc[3])
                 series = rawfunc_df[rfcol].copy()
                 skipcols.append(rfcol)
-                regular_gain = data_vars[rfcol[0]]['gain']
+                regular_gain = data_vars[rfcol[0]].get('gain', float(1))  # Default as in _match_exact_name
                 new_series, complete_gain_series \
                     = common.apply_gain_between_dates(series=series,
                                                       new_gain=new_gain,
@@ -1377,7 +1378,7 @@ class DataFlow:
                 new_offset = float(rawfunc[3])
                 series = rawfunc_df[rfcol].copy()
                 skipcols.append(rfcol)
-                regular_offset = data_vars[rfcol[0]]['offset']
+                regular_offset = data_vars[rfcol[0]].get('offset', float(0))  # Default as in _match_exact_name
                 new_series, complete_offset_series \
                     = common.add_offset_between_dates(series=series,
                                                       new_offset=new_offset,
@@ -1402,9 +1403,14 @@ class DataFlow:
                 kwargs = dict(collist=collist, rawfunc_df=rawfunc_df, skipcols=skipcols)
                 o2, skipcols = self._extract_skip_columns(col=rawfunc[1], **kwargs)
                 o2_temperature, skipcols = self._extract_skip_columns(col=rawfunc[2], **kwargs)
+                o2 = self._scale_rawfunc_input(series=o2, settings=data_vars[rawfunc[1]])
+                o2_temperature = self._scale_rawfunc_input(series=o2_temperature, settings=data_vars[rawfunc[2]])
                 if self.site == 'ch-cha':
                     new_series = ch_cha.correct_o2(o2=o2, o2_temperature=o2_temperature)
-                new_series_meta = data_vars[rawfunc[1]].copy()
+                else:
+                    raise ValueError(f"rawfunc correct_o2 (variable {rawfunc[1]}) is only defined for "
+                                     f"site ch-cha, not for {self.site}")
+                new_series_meta = self._derived_meta(data_vars[rawfunc[1]])
                 new_series_meta['measurement'] = "_SD" if "_SD_" in new_series_meta['field'] else "O2"
                 new_series_meta['units'] = "%"
                 new_series_meta['rawfunc'] = (f"correct_o2, calculated from {o2.name[0]} and {o2_temperature.name[0]}, "
@@ -1418,9 +1424,11 @@ class DataFlow:
                 kwargs = dict(collist=collist, rawfunc_df=rawfunc_df, skipcols=skipcols)
                 temperature, skipcols = self._extract_skip_columns(col=rawfunc[1], **kwargs)
                 lw_in_raw, skipcols = self._extract_skip_columns(col=rawfunc[2], **kwargs)
+                temperature = self._scale_rawfunc_input(series=temperature, settings=data_vars[rawfunc[1]])
+                lw_in_raw = self._scale_rawfunc_input(series=lw_in_raw, settings=data_vars[rawfunc[2]])
                 new_series = common.calc_lwin(temperature=temperature, lwinraw=lw_in_raw)
                 new_series.name = (rawfunc[3], 'W m-2')
-                new_series_meta = data_vars[rawfunc[2]].copy()
+                new_series_meta = self._derived_meta(data_vars[rawfunc[2]])
                 new_series_meta['field'] = rawfunc[3]
                 new_series_meta['measurement'] = "_SD" if "_SD_" in rawfunc[3] else "LW"
                 new_series_meta['units'] = "W m-2"
@@ -1434,12 +1442,16 @@ class DataFlow:
                 if series.dropna().empty:
                     continue
                 series.name = (field, series.name[1])  # Use name according to naming convention, needed as tuple
-                vpos = series.name[0].split('_')[-2]
+                parts = series.name[0].split('_')
                 try:
-                    depth = float(vpos)
-                except ValueError:
+                    depth = float(parts[-2])
+                except (ValueError, IndexError):
+                    # The depth is the vertical position in the field name, e.g. SDP_GF1_0.05_1.
+                    # Before, SWC was skipped here without a message (issue #21).
+                    self.log.warning(f"rawfunc {rawfunc[0]}: SWC not calculated for {rfcol[0]}, the depth "
+                                     f"cannot be read from field {field} (expected <name>_<hpos>_<depth>_<repl>)")
                     continue
-                new_series = None
+                series = self._scale_rawfunc_input(series=series, settings=data_vars[rfcol[0]])
                 if self.site == 'ch-fru':
                     new_series = ch_fru.calc_swc_from_sdp(series=series, depth=depth)
                 elif self.site == 'ch-cha':
@@ -1449,28 +1461,76 @@ class DataFlow:
                     if rawfunc[0] == 'calc_swc_sdp':
                         # SDP has to added in this extra step, because it is the secondary variable
                         # that is calculated:
-                        sdp_meta = data_vars[rfcol[0]].copy()
+                        sdp_meta = self._derived_meta(data_vars[rfcol[0]])
                         sdp_meta['measurement'] = "_SD" if "_SD_" in sdp.name[0] else "SDP"
                         sdp_meta['field'] = sdp.name[0]
                         sdp_meta['units'] = "unitless"
                         sdp_meta['rawfunc'] = "calc_swc, calculated from Theta, site-specific"
                         newdata_df[sdp.name] = sdp
                         newdata_vars[sdp.name[0]] = sdp_meta  # Copied metadata from base variable
+                else:
+                    raise ValueError(f"rawfunc {rawfunc[0]} (variable {rfcol[0]}) is only defined for "
+                                     f"sites ch-cha and ch-fru, not for {self.site}")
+
+                # The SWC name is the field with SDP replaced by SWC. Without SDP in the field
+                # name, SWC would silently replace the input variable (issue #21).
+                if new_series.name[0] == field:
+                    raise ValueError(f"rawfunc {rawfunc[0]}: field {field} of {rfcol[0]} must contain "
+                                     f"'SDP' (the SWC variable is named by replacing it with 'SWC')")
 
                 # SWC is new_series
-                new_series_meta = data_vars[rfcol[0]].copy()
+                new_series_meta = self._derived_meta(data_vars[rfcol[0]])
                 new_series_meta['measurement'] = "_SD" if "_SD_" in new_series.name[0] else "SWC"
                 new_series_meta['field'] = new_series.name[0]
                 new_series_meta['units'] = "%"
                 new_series_meta['rawfunc'] = "calc_swc, calculated from SDP/Theta, site-specific"
 
+            else:
+                raise ValueError(f"Unknown rawfunc {rawfunc[0]} for variable {rfcol[0]}")
+
             newdata_df[new_series.name] = new_series
             newdata_vars[new_series.name[0]] = new_series_meta  # Copied metadata from base variable
+
+        # No new or corrected variables, e.g. all skipped because they had no data or no
+        # depth (before, MultiIndex.from_tuples failed on the empty list and the file failed)
+        if newdata_df.columns.empty:
+            return None, None
 
         # Restore columns MultiIndex
         newdata_df.columns = pd.MultiIndex.from_tuples(newdata_df.columns)
 
         return newdata_df, newdata_vars
+
+    @staticmethod
+    def _scale_rawfunc_input(series: pd.Series, settings: dict) -> pd.Series:
+        """Apply the gain and offset of a raw variable before it is used in a rawfunc (issue #21)
+
+        A gain or offset in the config calibrates the raw signal, so it must be applied to the
+        input of a calculation, not to its result: e.g. LW_IN = sigma*T^4 + gain*LW_IN_RAW, not
+        (sigma*T^4 + LW_IN_RAW)*gain. The derived variable then gets gain 1 and offset 0 (see
+        _derived_meta). Nothing is done for gain 1 and offset 0, so the values stay exactly
+        the same as before.
+        """
+        gain = settings.get('gain', 1) if isinstance(settings, dict) else 1
+        offset = settings.get('offset', 0) if isinstance(settings, dict) else 0
+        if gain == 1 and offset == 0:
+            return series
+        return series.multiply(gain).add(offset)
+
+    @staticmethod
+    def _derived_meta(settings: dict) -> dict:
+        """Settings for a variable calculated by a rawfunc, copied from its raw variable
+
+        Gain and offset of the raw variable were already applied to the input of the
+        calculation (_scale_rawfunc_input), so the derived variable gets gain 1 and offset 0.
+        Before, the result was scaled again with the gain/offset of the raw variable.
+        float(1)/float(0) are the defaults of _match_exact_name, so the tags are the same as
+        before for variables without gain and offset.
+        """
+        meta = settings.copy()
+        meta['gain'] = float(1)
+        meta['offset'] = float(0)
+        return meta
 
     @staticmethod
     def _extract_skip_columns(col, collist, rawfunc_df, skipcols):

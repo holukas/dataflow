@@ -337,6 +337,25 @@ same filetype name silently replaced each other
 - All 164 filetype configs of Dec 2026 pass the check and are loaded exactly as before.
 - `dataflow.local_run.units_report` skips folders with config problems and prints them.
 
+### Rawfuncs: gain and offset before the calculation, clear errors
+
+[#21](https://github.com/holukas/dataflow/issues/21). Nothing changes for the current configs: the
+results of all 21 filetypes with rawfuncs are bit-identical to before, and so are their tags.
+
+- **Gain and offset of the raw inputs are applied before the calculation**, the calculated
+  variable gets gain 1 and offset 0. Before, the result was scaled with the gain/offset of the raw
+  variable, e.g. `LW_IN = (σT⁴ + LW_IN_RAW) · gain` instead of `σT⁴ + gain · LW_IN_RAW`; the same
+  for SWC from SDP and for the O2 correction. All these inputs have gain 1 and offset 0 today.
+- `apply_gain_between_dates` / `add_offset_between_dates` work without an explicit `gain` /
+  `offset` (default 1 / 0, before a `KeyError`).
+- SWC that cannot be calculated because the depth is missing in the field name is now a warning
+  (before: skipped without a message).
+- Clear errors (the file fails, the run continues) instead of an `AttributeError` or a silent
+  overwrite: a site-specific rawfunc (`correct_o2`, `calc_swc`) for another site, an unknown
+  rawfunc, an SWC field without `SDP` (the SWC variable would replace its input), a CH-FRU SWC
+  depth below 1.2 m (before a `print` and a `KeyError`).
+- A file whose rawfunc variables are all skipped (no data, no depth) no longer fails.
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -352,8 +371,6 @@ High:
 
 Medium:
 
-- [#21](https://github.com/holukas/dataflow/issues/21) Rawfunc problems: gain/offset re-applied to
-  derived variables, silent skips, crashes for other sites
 - Speed: [#39](https://github.com/holukas/dataflow/issues/39) line-protocol serialization
 
 Low:

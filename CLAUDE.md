@@ -203,6 +203,11 @@ whole job). Stages:
   `apply_gain_between_dates`, `add_offset_between_dates`, `calc_lwin`) and some are **site-specific**
   (`ch_cha.py`, `ch_fru.py`: e.g. `correct_o2`, `calc_swc_from_sdp`) — dispatched by `self.site`. A
   rawfunc either replaces an existing variable's data/metadata or creates a new derived variable.
+  Gain/offset of the raw inputs are applied **before** a calculation (`_scale_rawfunc_input`, only
+  if not 1/0, so values stay bit-identical), and calculated variables get gain 1 / offset 0
+  (`_derived_meta`). A site without the function, an unknown rawfunc, or an SWC field without
+  `SDP` raise a `ValueError` (the file fails); an SWC field without a depth is skipped with a
+  warning.
 
 - **frequency detection**: `common/times.py:DetectFrequency` infers the time resolution and compares
   it against the config's `data_raw_freq`.
