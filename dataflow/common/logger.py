@@ -48,6 +48,17 @@ def setup_logger(run_id: str, dir_out_run: Path, name: str):
     return logger, logfile_name
 
 
+def close_logger(logger: logging.Logger) -> None:
+    """Close and remove all handlers of a run logger (issue #29)
+
+    The log file stays open until its handler is closed. Without this, the file handles
+    pile up when DataFlow runs several times in one process (e.g. local runs).
+    """
+    for handler in list(logger.handlers):
+        handler.close()
+        logger.removeHandler(handler)
+
+
 def create_logger(name: str, logfile_path: Path = None):
     """
     Create named logger that writes to the console and to a log file

@@ -18,9 +18,9 @@ def add_timezone_to_timestamp(timezone_offset_to_utc_hours: int,
         Timestamp index with timezone info added.
 
     """
-    sign = '+' if timezone_offset_to_utc_hours >= 0 else '-'
-    hours_minutes = f"{str(timezone_offset_to_utc_hours).zfill(2)}:00"
-    timezone_utc = f'UTC{sign}{hours_minutes}'
+    # A fixed offset to UTC. Before, the offset was built as a string ('UTC+01:00'), which
+    # gave 'UTC--1:00' for negative offsets and crashed (issue #29).
+    timezone_utc = dt.timezone(dt.timedelta(hours=timezone_offset_to_utc_hours))
     timezoned_ix = timestamp_index.tz_localize(timezone_utc)
     return timezoned_ix
 
@@ -227,6 +227,11 @@ class DetectFrequency:
                           f"       from full data = {freq_full} / {self.freqfrom_full} (OK)\n"
                           f"       from timedelta = {freq_timedelta} / {self.freqfrom_timedelta} (OK)\n"
                           f"       from progressive = {freq_progressive} / {self.freqfrom_progressive} (OK)\n")
+            else:
+                # All three methods found a time resolution, but not the same one. The
+                # result from the full data is the most reliable (all timestamps are
+                # regular). Before, freq stayed None in this case (issue #29).
+                self.freq = freq_full
 
         elif freq_full:
             # High certainty, freq found from full range of dataset

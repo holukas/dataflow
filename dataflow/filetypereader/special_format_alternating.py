@@ -39,7 +39,6 @@ def special_format_alternating(data_df, goodrows_col, goodrows_ids, filetypeconf
         n_raw_varnames = len(raw_varnames)  # Number of vars for this ID
         df = df.iloc[:, 0:n_raw_varnames].copy()  # Keep number of cols for this ID
         df.columns = raw_varnames  # Assign correct varnames
-        df
         dfs.append(df)
 
     return dfs

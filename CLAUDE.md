@@ -194,7 +194,8 @@ whole job). Stages:
 - **frequency detection**: `common/times.py:DetectFrequency` infers the time resolution and compares
   it against the config's `data_raw_freq`.
 
-- **Logging** (`dataflow/common/logger.py`): one logger per run (name = run id) with two handlers.
+- **Logging** (`dataflow/common/logger.py`): one logger per run (name = run id) with two handlers,
+  closed by `logger.close_logger` at the end of `run()` (log nothing after that).
   The console (INFO, `HH:MM:SS message`, `WARNING:` prefix) shows only the run header, file counts
   per filetype, two lines per file (`[n/N]`), warnings and the run summary; keep it short and plain
   ASCII (it is appended to cron log files on gl-calcs). Details go to the log file

@@ -4,7 +4,6 @@
 # https://github.com/influxdata/influxdb-client-python
 # https://docs.influxdata.com/influxdb/cloud/tools/client-libraries/python/#query-data-from-influxdb-with-python
 import datetime as dt
-import fnmatch
 import importlib.metadata
 import logging
 import os
@@ -146,7 +145,7 @@ class DataFlow:
         # Run ID
         _year = "ALL" if not self.year else str(self.year).zfill(4)
         _month = "ALL" if not self.month else str(self.month).zfill(2)
-        self.run_id = make_run_id(prefix="DF", suffix=f"{self.year}-{_month}")
+        self.run_id = make_run_id(prefix="DF", suffix=f"{_year}-{_month}")
 
         # Set directories
         self.dir_out_run, self.dir_source = self._setdirs()
@@ -170,7 +169,6 @@ class DataFlow:
         self._filedata_details_rows = []
         self.varscanner_df = pd.DataFrame()
         self.filedata_details_df = pd.DataFrame()
-        self.vars_empty_not_uploaded = []  # Variables that were found to contain no data
 
         # Counts for the run summary, filled by _varscanner
         self.stats = dict(files_done=0, files_skipped=0, files_failed=0, files_not_processed=0,
@@ -208,6 +206,7 @@ class DataFlow:
             self.exit_code = self._get_exit_code(crashed=crashed)
             self._store_failed_files_csv()
             self._log_end()
+            logger.close_logger(self.log)
 
     def _get_exit_code(self, crashed: bool) -> int:
         if crashed:
@@ -297,8 +296,10 @@ class DataFlow:
 
         # Database client and write api only for uploads. A dry run (ingest=False) does
         # not create them, so it never connects to the database.
+        # timeout: ms per HTTP request. Before 999_000 (about 16 min), so a hung request
+        # blocked the cron job that long before a retry (issue #46).
         self.client = InfluxDBClient(url=self.conf_db['url'], token=self.conf_db['token'], org=self.conf_db['org'],
-                                     timeout=999_000, enable_gzip=True) if self.ingest else None
+                                     timeout=60_000, enable_gzip=True) if self.ingest else None
 
         # Messages of the database client (retries, failed batches) go to the log file
         # of this run instead of stderr. Failed writes are also counted by the write
@@ -440,7 +441,10 @@ class DataFlow:
                                        retry_interval=5_000,
                                        max_retries=5,
                                        max_retry_delay=30_000,
-                                       exponential_base=2),
+                                       exponential_base=2,
+                                       # close() waits at most this long (ms) for batches that
+                                       # are still retrying, see _check_run_writes (issue #46)
+                                       max_close_wait=300_000),
             success_callback=self._on_write_success,
             error_callback=self._on_write_error,
             retry_callback=self._on_write_retry)
@@ -493,7 +497,7 @@ class DataFlow:
     def _check_run_writes(self) -> None:
         """After the write api was closed: were all points of the run written?
 
-        When closing, the write api waits at most 'max_close_wait' (default 5 min) for
+        When closing, the write api waits at most 'max_close_wait' (5 min) for
         batches that are still retrying, then drops them without a callback. Such points
         are counted as failed. (The write api has no working flush(), so this can only be
         checked for the whole run, not per file.)
@@ -979,12 +983,17 @@ class DataFlow:
         # variables in the file, while the boolean 'parse_pos_indices'
         # is only for the current variable.
         if filetypeconf['data_vars_parse_pos_indices'] or parse_pos_indices:
-            try:
-                newvar['hpos'] = newvar['field'].split('_')[-3]
-                newvar['vpos'] = newvar['field'].split('_')[-2]
-                newvar['repl'] = newvar['field'].split('_')[-1]
-            except:
-                pass
+            parts = str(newvar['field']).split('_')
+            if len(parts) >= 3:
+                newvar['hpos'], newvar['vpos'], newvar['repl'] = parts[-3:]
+            else:
+                # Fewer than three '_' parts: no positions, the tags stay '-not-given-'.
+                # Normal for e.g. RECORD or TIMESTAMP, but also a sign of a typo in the
+                # field name. Log file only, it would be on the console in every cron run
+                # (before: a bare 'except: pass', issue #32).
+                self.log.debug(f"No position indices in field '{newvar['field']}' (raw variable "
+                               f"'{newvar['raw_varname']}'): expected <name>_<hpos>_<vpos>_<repl>, "
+                               f"hpos/vpos/repl stay -not-given-")
 
         newvar['varname'] = newvar['field']
         newvar['gain'] = gain
@@ -997,13 +1006,11 @@ class DataFlow:
 
     @staticmethod
     def _get_varname_naming_convention(raw_varname, data_vars) -> str:
-        """Map standarized naming convention varname to raw varname, stored as *field* in db"""
-        if raw_varname in data_vars:
-            field = data_vars[raw_varname]['field'] \
-                if data_vars[raw_varname]['field'] else raw_varname
-        else:
-            field = '-not-defined-'
-        return field
+        """Map standarized naming convention varname to raw varname, stored as *field* in db
+
+        Only called for variables in data_vars (greenlit), the others are handled before.
+        """
+        return data_vars[raw_varname]['field'] if data_vars[raw_varname]['field'] else raw_varname
 
     @staticmethod
     def _get_units_naming_convention(conf_unitmapper, raw_units, assigned_units) -> str:
@@ -1076,10 +1083,7 @@ class DataFlow:
                 rawfunc, offset, ignore_between, parse_pos_indices)
 
     def _check_if_vardata_available(self, series: pd.Series) -> bool:
-        isavailable = bool(series.notna().any())  # Same as 'not series.dropna().empty', without a copy
-        if not isavailable:
-            self.vars_empty_not_uploaded.append(series.name)
-        return isavailable
+        return bool(series.notna().any())  # Same as 'not series.dropna().empty', without a copy
 
     def _detect_frequency(self, df, data_raw_freq) -> dict:
         # Time resolution cannot be detected for files which
@@ -1102,8 +1106,7 @@ class DataFlow:
         # the same data, otherwise InfluxDB stores a second series with the same timestamps
         # (issue #14). Detection fails for short files (e.g. a logger file uploaded by cron
         # while it has only a few rows: 'irregular' or '-only-single-record-'), so then
-        # the time resolution from the filetype config is used. None: the detection methods
-        # disagreed.
+        # the time resolution from the filetype config is used.
         freq_unstable = freq_detected in (None, 'irregular', '-only-single-record-')
         freq_tag = data_raw_freq if freq_unstable else freq_detected
 
@@ -1114,23 +1117,6 @@ class DataFlow:
                 'freqfrom_full': freqfrom_full,
                 'freqfrom_timedelta': freqfrom_timedelta,
                 'freqfrom_progressive': freqfrom_progressive}
-
-    def _collect_var_info(self, incoming_df, ufileinfo, varscanner_df) -> pd.DataFrame:
-        """Collect variable info, for each found variable."""
-        for var in incoming_df.columns:
-            varinfo = {
-                'variable': var,
-                'filename': ufileinfo['filename'],
-                'filetype': ufileinfo['config_filetype'],
-                'filepath': ufileinfo['filepath'],
-                'firstdate': str(incoming_df[var].index[0]),
-                'lastdate': str(incoming_df[var].index[-1]),
-                'n_vals': incoming_df[var].dropna().count(),
-                'n_missing_vals': incoming_df[var].isnull().sum(),
-            }
-            varscanner_df = pd.concat([varscanner_df, pd.DataFrame.from_dict([varinfo])],
-                                      axis=0, ignore_index=True)
-        return varscanner_df
 
     def _format_special_formats(self, file_df, filetypeconf, config_filetype):
         # Convert special data structures
@@ -1257,27 +1243,6 @@ class DataFlow:
             return False
         else:
             return True
-
-    @staticmethod
-    def _check_varscanner_work(root, files) -> bool:
-        """Check whether varscanner has already worked on this folder."""
-        _seen_by_vs = f"__varscanner-was-here-*__.txt"
-        matching = fnmatch.filter(files, _seen_by_vs)
-        if matching:
-            # varscanner worked already in this folder
-            print(f"    ### (!)WARNING: VARSCANNER RESULTS ALREADY AVAILABLE ###:")
-            print(f"    ### The file {_seen_by_vs} indicates that the "
-                  f"folder: {root} was already visited by VARSCANNER --> Skipping folder")
-            return True
-        else:
-            # New folder, varscanner was not here yet
-            now_time_str = dt.datetime.now().strftime("%Y%m%d%H%M%S")
-            outfile = Path(root) / f"__varscanner-was-here-{now_time_str}__.txt"
-            f = open(outfile, "w")
-            f.write(f"This folder was visited by DATAFLOW / VARSCANNER on "
-                    f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}.")
-            f.close()
-            return False
 
     def _execute_rawfuncs(self, rawfunc_df, data_vars) -> tuple[DataFrame, dict]:
         """Execute raw data functions defined in the config file, for each variable

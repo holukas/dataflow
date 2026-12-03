@@ -42,8 +42,6 @@ class FileTypeReader:
         self.logger = logger
 
         self.data_df = pd.DataFrame()
-        self.df_list = pd.DataFrame()
-        self.missed_ids = None
 
         # Settings for .read_csv
 

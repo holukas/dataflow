@@ -233,6 +233,33 @@ real files), and dry runs (`ingest=False`) of 3 filegroups with broken files.
   not available. Before, the client was created but not used (one item of
   [#29](https://github.com/holukas/dataflow/issues/29)).
 
+### Small fixes and cleanup
+
+- **Database client timeout** ([#46](https://github.com/holukas/dataflow/issues/46)): 60 s per
+  request instead of about 16 min, so a hung request no longer blocks a cron job for a quarter of an
+  hour before it is retried. `max_close_wait` (5 min) is now set explicitly; points not confirmed
+  by then are still counted as failed.
+- **Negative time zone offsets** (`data_timestamp_timezone_offset_to_utc_hours`, #29) no longer
+  crash (before: `UTC--1:00`); fractional offsets (e.g. `5.5`) work too. Offsets of `+1` give the
+  same timestamps as before.
+- **Time resolution** (#29): when all three detection methods find a time resolution but disagree,
+  the result from the full data is used. Before, it stayed empty (the `freq` tag then fell back to
+  `data_raw_freq`).
+- **Run id without `-y`** (#29): the run folder now ends in `_ALL-ALL` instead of `_None-ALL`.
+- **The log file is closed at the end of a run** (#29), so its file handle is released (e.g. when
+  `local_run.py` runs several filegroups in one process).
+- **Position indices** ([#32](https://github.com/holukas/dataflow/issues/32)): a field with fewer
+  than three `_` parts (e.g. `RECORD`, or a typo) is now noted in the log file instead of a bare
+  `except: pass`. Tags are the same as before.
+- **Removed dead code** ([#33](https://github.com/holukas/dataflow/issues/33)): `_collect_var_info`,
+  `_check_varscanner_work`, the unused list of empty variables, an unreachable branch, and unused
+  attributes in `FileTypeReader` and `special_format_alternating.py`. `pagebuilder/` stays.
+- Configs repo: the generic EddyPro L0 filetype no longer uploads `TIMESTAMP_START` as a variable
+  ([#47](https://github.com/holukas/dataflow/issues/47)); existing values stay in the database
+  until they are deleted.
+- Tested offline with the fake database client: the uploads are identical to before (except the
+  `TIMESTAMP_START` variable of #47).
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -262,22 +289,20 @@ Low:
 
 - [#27](https://github.com/holukas/dataflow/issues/27) -ICOSSEQ-: rows of a location can be lost when
   two locations share a timestamp
-- [#29](https://github.com/holukas/dataflow/issues/29) Small logic fixes, checklist (*quick*)
+- [#29](https://github.com/holukas/dataflow/issues/29) (rest) Small logic fixes in the FileScanner
+  (*quick*)
 - [#30](https://github.com/holukas/dataflow/issues/30) Fragile filedate parsing; headerless files
   with `data_vars_from`
 - [#31](https://github.com/holukas/dataflow/issues/31) Dual import pattern: source runs depend on the
   installed package
-- [#32](https://github.com/holukas/dataflow/issues/32) Broad `except` clauses hide errors (*quick*)
-- [#33](https://github.com/holukas/dataflow/issues/33) Remove dead and unreachable code (*quick*)
+- [#32](https://github.com/holukas/dataflow/issues/32), [#33](https://github.com/holukas/dataflow/issues/33)
+  (rest) Broad `except` clauses and dead code in the FileScanner (*quick*)
 - [#34](https://github.com/holukas/dataflow/issues/34) NAS snapshot or hidden folders may be walked
   on the Linux mount (check first)
 - [#35](https://github.com/holukas/dataflow/issues/35) File mtime uses the system's local time zone
 - [#37](https://github.com/holukas/dataflow/issues/37) Check the production output folder in
   `dirs.yaml` (configs repo) (*quick*)
-- [#47](https://github.com/holukas/dataflow/issues/47) EddyPro L0 filetype uploads `TIMESTAMP_START`
-  as a variable (configs repo) (*quick*)
-- Speed: [#45](https://github.com/holukas/dataflow/issues/45) (rest) per-variable `copy()`, `dropna`,
-  [#46](https://github.com/holukas/dataflow/issues/46) client timeout and batch settings (*quick*)
+- Speed: [#45](https://github.com/holukas/dataflow/issues/45) (rest) per-variable `copy()`, `dropna`
 
 ## v0.23.0 | 5 Nov 2026
 
