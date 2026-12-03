@@ -126,10 +126,22 @@ whole job). Stages:
    writing to InfluxDB via the batching `write_api`. Produces CSV reports `2-0_*` (per-file data
    details) and `3-*` (per-variable info, unique vars, vars not "greenlit").
 
-4. **FileTypeReader** (`dataflow/filetypereader/filetypereader.py`) — wraps `pd.read_csv` (python
-   engine, with documented fallbacks for `EmptyDataError`, ragged `ValueError` rows, and NUL-byte
-   `_csv.Error` → c engine). Builds the timestamp index from a single column or by combining columns
-   (`_build_timestamp`, e.g. `YEAR0+MONTH1+DAY2+HOUR3+MINUTE4` or `YEAR+DOY+TIME`).
+4. **FileTypeReader** (`dataflow/filetypereader/filetypereader.py`) — wraps `pd.read_csv`. Tries the
+   **c engine** first (about 4× faster, `low_memory=False` so dtypes are inferred from the whole
+   column like the python engine) and keeps its result only if it is clean
+   (`_c_result_doubtful`: no pandas warnings, no quote/delimiter/newline inside a text value).
+   Otherwise, and for regex delimiters other than `\s+`, it reads with the **python engine** and its
+   documented fallbacks (`EmptyDataError` → empty frame; a `ValueError` retry with
+   `data_skiprows` + rows 0 and 1, only for files without header rows). On broken files (lines
+   glued together, broken quotes) the two engines give different rows and the c engine can even
+   return whole columns as NaN, so keep that check when changing the reader, and compare old vs new
+   output on real files. `UnicodeDecodeError` is not retried (clear `ValueError` naming
+   `data_encoding`). pandas warnings are recorded (not printed to stderr); skipped lines and rows
+   with a missing or invalid timestamp are counted in `read_stats` (`get_read_stats()`) and logged
+   (DEBUG; console WARNING from 5% or 100 rows). Builds the timestamp index from a single column or
+   by combining columns (`_build_timestamp`, e.g. `YEAR0+MONTH1+DAY2+HOUR3+MINUTE4` or
+   `YEAR+DOY+TIME`; invalid dates become NaT and are dropped, HOUR=24 is the next day 00:00, TIME=2400
+   is invalid).
 
 5. **Cleaning** (`DataFlow._format_data` + helpers in `dataflow/filetypereader/funcs.py`) — sort
    index, drop duplicate timestamps, coerce to numeric, drop bad rows, replace inf with NaN, add a

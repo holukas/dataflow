@@ -7,9 +7,10 @@ This file is used to start uploading data manually from
 a local machine (instead of a server cronjob automation).
 """
 import multiprocessing
+import sys
 import time
 
-from dataflow.local_run.calls import run_dataflow
+from dataflow.local_run.calls import run_dataflow_process
 
 # # todo CH-AES
 # SITE = 'ch-aes'
@@ -172,12 +173,19 @@ if __name__ == '__main__':
     #     kwargs['year'] = year
     for filegroup in FILEGROUPS:
         kwargs['filegroup'] = filegroup
-        p = multiprocessing.Process(target=run_dataflow, kwargs=kwargs)
+        p = multiprocessing.Process(target=run_dataflow_process, kwargs=dict(kwargs))
         p.start()
-        processes.append(p)
+        processes.append((filegroup, p))
 
-    for p in processes:
+    for filegroup, p in processes:
         p.join()
 
+    # Exit codes (see dataflow.main): 0 ok, 1 could not run or crashed, 2 files or database writes failed
+    failed = [(filegroup, p.exitcode) for filegroup, p in processes if p.exitcode != 0]
     toc = time.perf_counter()
-    print(f"Process finished in {toc - tic} seconds.")
+    print(f"Process finished in {toc - tic:.1f} seconds, "
+          f"{len(processes) - len(failed)} of {len(processes)} filegroups ok.")
+    for filegroup, exitcode in failed:
+        print(f"FAILED: filegroup {filegroup} exit code {exitcode}, see its output and log file above.")
+    # A negative exitcode means the process was killed by a signal (Linux)
+    sys.exit(max([code if code > 0 else 1 for _, code in failed], default=0))
