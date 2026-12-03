@@ -345,14 +345,13 @@ class FileScanner:
         self.filescanner_df = self.filescanner_df.sort_values(
             by=['filename', 'filepath'], kind='stable', key=self._sort_key)
 
+        # Reset index, starting at 1
+        self.filescanner_df.index = arange(1, len(self.filescanner_df) + 1)
+
     @staticmethod
     def _sort_key(col: pd.Series) -> pd.Series:
         """Sort as text, paths with '/' as separator, so that the order is the same on Windows and Linux"""
         return col.astype(str).str.replace('\\', '/', regex=False)
-
-        # Reset index, starting at 1
-        # self.filescanner_df=self.filescanner_df.reset_index(drop=True)
-        self.filescanner_df.index = arange(1, len(self.filescanner_df) + 1)
 
     @staticmethod
     def _mtime(st_mtime: float) -> str:
