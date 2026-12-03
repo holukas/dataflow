@@ -176,6 +176,23 @@ round (in `dataflow.filescanner.filescanner`, `dataflow.main.DataFlow._filescann
   message. Such folders, and files whose size and date cannot be read, are now shown as warnings,
   listed in the new report `1-4_<run_id>_filescanner_unreadable.csv`, and the run ends with exit
   code 2.
+- **File modification times are Swiss time on both systems**
+  ([#35](https://github.com/holukas/dataflow/issues/35)): the column `filemtime` (reports `1-*`)
+  and the filedate of filetypes with `filetype_dateparser: false` (e.g. the METEOSCREENINGTOOL and
+  EddyPro Level-0 files) used the time zone of the computer. They now always use `Europe/Zurich`
+  (CET/CEST), so a server in UTC gives the same times and filetypes as a Windows run. Nothing
+  changes on a computer that already uses Swiss time. `-n NEWESTFILES` now sorts by the exact
+  time instead of the text, so in the hour when daylight saving time ends (the clock shows
+  02:00-03:00 twice) the newer file is kept.
+- **Faster file scanning** ([#43](https://github.com/holukas/dataflow/issues/43),
+  [#44](https://github.com/holukas/dataflow/issues/44)): the size and date of a file are read
+  with the folder listing (`os.scandir`), on Windows without an extra request per file to the
+  file system or network share; the results table is built once instead of cell by cell. Local
+  test with 12,000 files on Windows: 8.3 s before, 0.8 s now, same results. `-l FILELIMIT` now
+  stops the scan when enough files are found (before, the rest of the folder tree was still
+  walked, and unreadable folders there still gave exit code 2).
+- Reports `1-*`: files of `-ICOSSEQ-` filetypes now show `-ICOSSEQ-` in column `special_format`
+  (before `False`; one item of [#29](https://github.com/holukas/dataflow/issues/29)).
 
 ### Faster and more robust reading of data files
 
@@ -271,7 +288,6 @@ Low:
 - [#33](https://github.com/holukas/dataflow/issues/33) Remove dead and unreachable code (*quick*)
 - [#34](https://github.com/holukas/dataflow/issues/34) NAS snapshot or hidden folders may be walked
   on the Linux mount (check first)
-- [#35](https://github.com/holukas/dataflow/issues/35) File mtime uses the system's local time zone
 - [#37](https://github.com/holukas/dataflow/issues/37) Check the production output folder in
   `dirs.yaml` (configs repo) (*quick*)
 - [#47](https://github.com/holukas/dataflow/issues/47) EddyPro L0 filetype uploads `TIMESTAMP_START`
