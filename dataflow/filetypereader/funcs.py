@@ -1,6 +1,7 @@
 import datetime as dt
 import fnmatch
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,49 @@ VAR_REQUIRED = ('field', 'units', 'measurement')
 VAR_OPTIONAL = ('gain', 'offset', 'rawfunc', 'ignore_after', 'ignore_between', 'parse_pos_indices')
 SPECIAL_FORMATS = (False, '-ALTERNATING-', '-ICOSSEQ-')
 _MAX_PROBLEMS_SHOWN = 30
+
+# Date directives allowed in 'filetype_dateparser' (issue #30). All have a fixed width, so the
+# length of the date part of the filename follows from the format alone (filedate_length).
+# %b is the English month abbreviation (Jan ... Dec). Directives with a variable width (%B, %A,
+# %f, %z, ...) cannot be used: the filescanner would not know where the date part ends.
+FILEDATE_DIRECTIVES = frozenset('YymdHMSjb%')
+_FILEDATE_DIRECTIVE = re.compile('%(.?)', flags=re.DOTALL)
+# Any date gives the same width for the directives above. Day 363 of a leap year, so that
+# %j has three digits.
+_FILEDATE_REFERENCE = dt.datetime(2000, 12, 28, 23, 59, 59)
+
+
+def filedate_length(dateparser: str) -> int:
+    """Length of the filename part that 'filetype_dateparser' (a strptime format) parses
+
+    E.g. 22 for 'DAV_Meteo_NABEL_%y%m%d' and 19 for 'meteo%Y%m%d%H.a%M'. The filescanner parses
+    filename[:length], so the date part must be at the start of the filename, and the filename
+    can go on after it (e.g. 'Davos10Min-%Y%m%d-' for 'Davos10Min-20231201-0001.dat').
+    """
+    return len(_FILEDATE_REFERENCE.strftime(dateparser))
+
+
+def _check_dateparser(filetype: str, dateparser) -> list:
+    """Problems with 'filetype_dateparser': false, 'get_from_filepath', a format or a list of these"""
+    problems = []
+    for parser in (dateparser if isinstance(dateparser, list) else [dateparser]):
+        if parser is False or parser == 'get_from_filepath':
+            continue
+        if not isinstance(parser, str) or not parser:
+            problems.append(f"{filetype}: filetype_dateparser must be a date format like "
+                            f"'meteo%Y%m%d%H.a%M', false or get_from_filepath, not {parser!r}")
+            continue
+        directives = _FILEDATE_DIRECTIVE.findall(parser)
+        bad = sorted({f"%{d}" if d else "'%' at the end" for d in directives if d not in FILEDATE_DIRECTIVES})
+        if bad:
+            problems.append(f"{filetype}: filetype_dateparser {parser!r}: {', '.join(bad)} cannot be "
+                            f"used, only {', '.join(sorted(f'%{d}' for d in FILEDATE_DIRECTIVES))}")
+        # strptime cannot parse a directive twice (re.error, not ValueError: the run would stop)
+        twice = sorted({f"%{d}" for d in directives if d != '%' and directives.count(d) > 1})
+        if twice:
+            problems.append(f"{filetype}: filetype_dateparser {parser!r}: {', '.join(twice)} "
+                            f"used more than once, strptime cannot parse this")
+    return problems
 
 
 def get_conf_filetypes(folder: Path, ext: str = 'yaml') -> dict:
@@ -151,6 +195,8 @@ def _check_filetype(filetype: str, conf: dict, source) -> list:
                         f"of hours like 1, not {offset!r}")
     if special_format == '-ALTERNATING-' and not conf.get('data_keep_good_rows'):
         problems.append(f"{filetype}: data_special_format '-ALTERNATING-' needs data_keep_good_rows")
+    if 'filetype_dateparser' in conf:
+        problems += _check_dateparser(filetype=filetype, dateparser=conf['filetype_dateparser'])
     for key in ('data_vars', 'data_vars2'):
         if key in conf and not isinstance(conf[key], dict):
             problems.append(f"{filetype}: {key} must be a list of variables (name: settings)")

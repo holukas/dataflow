@@ -337,6 +337,30 @@ same filetype name silently replaced each other
 - All 164 filetype configs of Dec 2026 pass the check and are loaded exactly as before.
 - `dataflow.local_run.units_report` skips folders with config problems and prints them.
 
+### Filedate from the filename: the date part has the length of the format
+
+The filescanner parsed the filedate from the first `len(filetype_dateparser) + 2` characters of the
+filename. This was right only for formats with exactly one `%Y` (4 digits for 2 characters)
+([#30](https://github.com/holukas/dataflow/issues/30), in `dataflow.filescanner.filescanner`,
+`dataflow.filetypereader.funcs`).
+
+- The filedate is now parsed from the first `n` characters of the filename, where `n` is the length
+  of a date written with the format (`filedate_length()`, e.g. 22 for `DAV_Meteo_NABEL_%y%m%d`). The
+  filename can go on after the date part, as before (e.g. `Davos10Min-%Y%m%d-` for
+  `Davos10Min-20231201-0001.dat`).
+- Formats that did not work before now work: `%y` or no year with something after the date
+  (`YS_%y%m%d` for `YS_231201_v2.dat`), `%j` (`DOY_%Y%j.dat`), `%b` (`MON_%d%b%Y.txt`). A format with
+  `%j` and text after it could give a wrong filedate without an error, e.g. `DOYS_%Y_%j` read
+  `DOYS_2023_335_a.dat` as day 33 (2023-02-02) instead of day 335.
+- Same filedates and filetypes for all 164 filetype configs of Dec 2026 (all use `%Y`, `%m`, `%d`,
+  `%H`, `%M`, and once `%y`). Only difference: `DAV_Meteo_NABEL_%y%m%d.CSV` (the only format
+  without `%Y`) now also matches filenames that go on after `.CSV`, e.g.
+  `DAV_Meteo_NABEL_190101.CSV_0001.CSV`. Real files end with `.CSV`, they get the same result.
+- Config check (exit code 1 before any file is read): `filetype_dateparser` must be `false`,
+  `get_from_filepath`, a format or a list of these. Formats can use only `%Y %y %m %d %H %M %S %j
+  %b %%` (fixed width; `%B`, `%f`, `%z` etc. have no fixed width), each at most once (a second `%Y`
+  made `strptime` raise an error that stopped the whole run).
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -358,8 +382,6 @@ Medium:
 
 Low:
 
-- [#30](https://github.com/holukas/dataflow/issues/30) Fragile filedate parsing; headerless files
-  with `data_vars_from`
 - [#31](https://github.com/holukas/dataflow/issues/31) Dual import pattern: source runs depend on the
   installed package
 - [#34](https://github.com/holukas/dataflow/issues/34) NAS snapshot or hidden folders may be walked

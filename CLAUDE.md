@@ -89,7 +89,11 @@ naming pattern, e.g. `DAV10-RAW-PA-202112020000-TOA5-DAT-10S`) defines how to re
 kind of file:
 - recognition: `filetype_id` (fnmatch pattern(s)), `filetype_dateparser` (strptime pattern(s), or
   `get_from_filepath`, or `false` to use file mtime), `filetype_valid_from`/`filetype_valid_to`
-  (date range the filetype applies to), `can_be_used_by_filescanner`.
+  (date range the filetype applies to), `can_be_used_by_filescanner`. A strptime pattern is parsed
+  from the **start** of the filename, only the first `filedate_length(pattern)` characters (the
+  length of a date written with the pattern, `funcs.py`), so the filename can go on after the date
+  part (e.g. `Davos10Min-%Y%m%d-`). Hence only fixed-width directives are allowed, each at most once:
+  `FILEDATE_DIRECTIVES` (`%Y %y %m %d %H %M %S %j %b %%`); the config check rejects others.
 - reading: `data_delimiter`, `data_skiprows`, `data_headerrows`, `data_timestamp_column`,
   `data_timestamp_format`, `data_build_timestamp`, `data_na_values`, `filetype_gzip`, `data_encoding`,
   `data_special_format`, `data_raw_freq`, `data_keep_good_rows`/`data_remove_bad_rows`.

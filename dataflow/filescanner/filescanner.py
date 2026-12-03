@@ -13,6 +13,13 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from numpy import arange
 
+try:
+    # For CLI
+    from ..filetypereader.funcs import filedate_length
+except ImportError:
+    # For local machine
+    from filetypereader.funcs import filedate_length
+
 # Time zone of the file modification times (column 'filemtime', and the filedate of filetypes
 # with 'filetype_dateparser: false'). Fixed, so that a run on gl-calcs gives the same times as a
 # run on Windows, whatever time zone the server uses. Windows has no time zone database, there
@@ -101,7 +108,7 @@ class FileScanner:
         # Filetypes in the order they are checked, with 'filetype_id' and 'filetype_dateparser'
         # as lists. Done once here instead of for every file and filetype.
         self._filetypes = [(filetype, self._as_list_of_ids(filetypeconf['filetype_id']),
-                            self._as_list(filetypeconf['filetype_dateparser']), filetypeconf)
+                            self._dateparsers(filetypeconf['filetype_dateparser']), filetypeconf)
                            for filetype, filetypeconf in self.conf_filetypes.items()]
 
         # All filetype_id patterns in lowercase, to check '.gz' files (see ignored_extensions_without_filetype)
@@ -115,9 +122,14 @@ class FileScanner:
         return filetype_id if isinstance(filetype_id, list) else filetype_id.split()
 
     @staticmethod
-    def _as_list(dateparser) -> list:
-        """'filetype_dateparser' is one format (or false, or 'get_from_filepath') or a list"""
-        return dateparser if isinstance(dateparser, list) else [dateparser]
+    def _dateparsers(dateparser) -> list:
+        """(format, length) for 'filetype_dateparser', one format (or false, or 'get_from_filepath') or a list
+
+        length: number of characters at the start of the filename that the format parses
+        (see filedate_length), None for false and 'get_from_filepath'.
+        """
+        dateparsers = dateparser if isinstance(dateparser, list) else [dateparser]
+        return [(p, filedate_length(p) if p and p != 'get_from_filepath' else None) for p in dateparsers]
 
     def _build_df(self, rows: list) -> pd.DataFrame:
         """Results table from the found files, all columns with dtype object, keys missing in a row are NaN"""
@@ -179,10 +191,10 @@ class FileScanner:
         """Filedate from the filename, the folder names or the file modification time
 
         Several formats can be given, the first one that works is used. Returns None if
-        no format works.
+        no format works. *dateparsers* is a list of (format, length), see _dateparsers.
         """
         filedate = None
-        for dateparser in dateparsers:
+        for dateparser, length in dateparsers:
             if not dateparser:
                 # 'filetype_dateparser: false': the datetime is not given in the filename
                 # (e.g. EddyPro full output files), the file modification time is used instead.
@@ -201,21 +213,15 @@ class FileScanner:
                     break
 
             else:
+                # The format is parsed from the start of the filename, only the part that the
+                # format describes: 'length' characters, e.g. 20 for 'Davos10Min-%Y%m%d-'.
+                # The filename can go on after it (strptime has no wildcards), e.g. with a
+                # number: 'Davos10Min-20231201-0001.dat'. A format can also cover the whole
+                # filename, e.g. 'CH-DAV_iDL_H1_0_1_TBL1_%Y_%m_%d_%H%M.dat'.
+                # Before, the part was len(format) + 2 characters, which was right only for
+                # formats with exactly one %Y (issue #30).
                 try:
-                    # Parse the filename for filedate, based on the length of the provided
-                    # dateparser string. Necessary to account for incremental numbers
-                    # at the end of the filename. This way only part of the filename
-                    # is used to check for filedate. Necessary b/c strptime does not
-                    # seem to accept wildcards to ignore e.g. the end of the filename
-                    # during parsing.
-                    #   Example setting where filename is parsed only partly:
-                    #       DAV11-RAW 'Davos10Min-%Y%m%d-'
-                    #       (ideally this could be parsed with 'Davos10Min-%Y%m%d-*.dat',
-                    #       but this is not possible b/c wildcard cannot be used)
-                    #   Example where filename is parsed in full, including file extension:
-                    #       'CH-DAV_iDL_H1_0_1_TBL1_%Y_%m_%d_%H%M.dat'
-                    length = len(dateparser) + 1
-                    filedate = dt.datetime.strptime(newfile['filename'][0:length + 1], dateparser)
+                    filedate = dt.datetime.strptime(newfile['filename'][:length], dateparser)
                     break
                 except ValueError:
                     continue
