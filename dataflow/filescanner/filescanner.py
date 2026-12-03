@@ -1,7 +1,6 @@
 """
 FILESCANNER
 """
-import datetime
 import datetime as dt
 import fnmatch
 import logging
@@ -143,7 +142,6 @@ class FileScanner:
                 # single element.
                 if not isinstance(filetypeconf['filetype_dateparser'], list):
                     filetypeconf['filetype_dateparser'] = [filetypeconf['filetype_dateparser']]
-                    # filetypeconf['filetype_dateparser'] = filetypeconf['filetype_dateparser'].split()
 
                 # Check if file conforms to one of the defined filedate formats
                 # Check if filedate can be parsed with one of the patterns
@@ -172,30 +170,30 @@ class FileScanner:
                                 continue
 
                         elif dateparser == 'get_from_filepath':
-                            # Check if the filepath gives an indication of the filedate
-                            try:
-                                # Check if the parent folder could be a month 01-12
-                                maybe_month = newfile['filepath'].parents[0].name
-                                pattern_months = '^(0[1-9]|1[012])$'
-                                result_month = re.match(pattern_months, maybe_month)
-
-                                # Check if the parent folder of the parent folder could be a year 1900-2099
-                                maybe_year = newfile['filepath'].parents[1].name
-                                pattern_years = '^(19[0-9][0-9]|20[0-9][0-9])$'
-                                result_year = re.match(pattern_years, maybe_year)
-
-                                if result_month and result_year:
-                                    filedate = dt.datetime(int(maybe_year), int(maybe_month), 1, 0, 0)
-                                    break
-                            except:
+                            # Check if the filepath gives an indication of the filedate, '.../YYYY/MM/file'
+                            parents = newfile['filepath'].parents
+                            if len(parents) < 2:
                                 continue
+                            # Check if the parent folder could be a month 01-12
+                            maybe_month = parents[0].name
+                            pattern_months = '^(0[1-9]|1[012])$'
+                            result_month = re.match(pattern_months, maybe_month)
+
+                            # Check if the parent folder of the parent folder could be a year 1900-2099
+                            maybe_year = parents[1].name
+                            pattern_years = '^(19[0-9][0-9]|20[0-9][0-9])$'
+                            result_year = re.match(pattern_years, maybe_year)
+
+                            if result_month and result_year:
+                                filedate = dt.datetime(int(maybe_year), int(maybe_month), 1, 0, 0)
+                                break
 
                     elif not dateparser:
                         # No *dateparser* means that in the filetype settings the setting *filetype_dateparser*
                         # was set to *false*.
                         # In case the datetime is not parsed directly from the filename (e.g. for
                         # EddyPro full output files), the file modification datetime is used instead.
-                        filedate = datetime.datetime.strptime(newfile['filemtime'], '%Y-%m-%d %H:%M:%S')
+                        filedate = dt.datetime.strptime(newfile['filemtime'], '%Y-%m-%d %H:%M:%S')
 
                 # Continue with next filetype if no filedate could be parsed
                 if not filedate:
@@ -216,23 +214,13 @@ class FileScanner:
         return newfile
 
     def _detect_special_format(self, newfile):
-        # Detect if file has special format that needs formatting
+        """Special format (e.g. '-ICOSSEQ-') given in the name of the filetype, or False"""
+        newfile['special_format'] = False
         for sf in self.special_formats:
             if sf in newfile['config_filetype']:
                 newfile['special_format'] = sf
-            else:
-                newfile['special_format'] = False
+                break
         return newfile
-
-        # # Do not continue with empty files
-        # if self.filescanner_df.loc[idx, 'filesize'] == 0:
-        #     break
-
-        # # Some filetypes have the same filename_id, e.g. meteo*.a*, which means that
-        # # the filedate is parsed even though the specific filetype was not defined.
-        # # In these cases, set the filedate to -not-defined- if *filetype* is also
-        # # -not-defined-.
-        # filedate = '-not-defined-' if filetype == '-not-defined-' else filedate
 
     def _is_ignored(self, filename: str) -> bool:
         """Check if a file is skipped because of its extension or name"""
@@ -293,20 +281,11 @@ class FileScanner:
                 filenum += 1
                 newfile['filesize'] = _stat.st_size
                 newfile['filemtime'] = self._mtime(st_mtime=_stat.st_mtime)
-                # Path(newfile['filepath']).stat().st_mtime
-                # Path(newfile['filepath']).stat().st_ctime
 
                 newfile = self._detect_filetype(newfile=newfile)
                 self.logger.debug(f"Found file #{filenum}: {newfile['filepath']}  "
                                   f"(size {newfile['filesize']} B, mtime {newfile['filemtime']})  "
                                   f"-> {newfile['config_filetype']}")
-
-                # Some filetypes are not allowed for filescanner
-                if newfile['config_filetype'] == '-ignored-':
-                    self.logger.debug(f"Ignoring file {newfile['filepath']}: its filetype is ignored "
-                                      f"(can_be_used_by_filescanner: false)")
-                    # ignored_files.append(filename)
-                    # continue
 
                 # Check if filescanner df was initialized correctly
                 # All keys available for the new file must also be present in the filescanner df
@@ -335,8 +314,6 @@ class FileScanner:
             self.filescanner_df = self.filescanner_df.sort_values(
                 by=['filemtime', 'filename', 'filepath'], ascending=[False, True, True],
                 kind='stable', key=self._sort_key)
-            # self.filescanner_df \
-            #     = self.filescanner_df.sort_values(by='filedate', axis=0, inplace=False, ascending=False)
             self.filescanner_df = self.filescanner_df.head(self.newestfiles)
             self.logger.debug(f"Keeping the {self.newestfiles} newest of {self.n_found} files "
                               f"(by file modification time, all files count, also files without filetype).")
