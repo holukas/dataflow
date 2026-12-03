@@ -142,6 +142,40 @@ between two uploads of the same data creates a second series with the same times
   all 16 writes and the reports `2-0`, `3-0`, `3-1`, `3-3` are identical to before, except the data
   removed by `ignore_between`. Not measured: the speed gain (no database available).
 
+### Faster upload: line protocol built once per variable
+
+Before, each variable was written as a DataFrame with 15 tag columns, and influxdb-client built the
+line protocol row by row in the calling thread. Now `dataflow.main` builds the lines itself
+(`_line_protocol`): the tag part once per variable, then one line per value, and writes the list of
+lines with the same batching `write_api`.
+([#39](https://github.com/holukas/dataflow/issues/39))
+
+- **The uploaded data is unchanged, byte for byte**: same tag order (sorted by key), same escaping
+  (the client's own escape tables), same number format (`str()` of the value, `i` for integers),
+  same timestamps (seconds, cut like the client), same quirks (an empty tag value is written as
+  `nan`; a tag value that is NaN/None is left out). So no new series and no field type conflicts.
+  The gain/offset series of rawfuncs (values that change between dates) are supported. Cases the
+  code does not build itself (data that is not a number, a field named like a tag; none occur
+  today) are still serialized by influxdb-client.
+- Checked against influxdb-client's own serializer (`data_frame_to_list_of_points` with the
+  arguments of the old write call): all writes of the EddyPro test files (with `ignore_*`,
+  rawfunc gain/offset series and an int gain), 46 own cases (tag values with spaces, commas, `=`,
+  quotes, backslashes, non-ASCII such as `°C` and `µmol m-2 s-1`, `''`, None, NaN, `-not-defined-`;
+  NaN values, an all-NaN variable, very small and large floats, int and bool data, gain/offset
+  series, time zones +1/0/-5/none, sub-second and pre-1970 timestamps) and 300 random cases: all
+  identical. Reports `1-*`, `2-0`, `3-*` and the log are unchanged.
+- The batches and point counts are unchanged: the write api still sends one item per line, so
+  `points_sent` and the line counts of the write callbacks (`_count_points`) match (checked with the
+  real batching `WriteApi`, HTTP replaced by a recorder: 855,425 of 855,425 points counted).
+- Measured offline, 100 variables with 8640 rows (1 day at 10 s): building the data and lines
+  85 ms -> 5 ms per variable; the whole `write()` call in the calling thread 116 ms -> 35 ms per
+  variable (the rest is influxdb-client's batching of each line).
+- No copies per variable any more: the variable is taken as a series of the file's DataFrame
+  (`df[[col]].copy()` before), rows with NaN are removed only if there are any, and no tag columns
+  are added. ([#45](https://github.com/holukas/dataflow/issues/45)) Intentionally not done:
+  skipping `multiply(gain)`/`add(offset)` for gain 1/offset 0, because they make every uploaded
+  field float64.
+
 ### File scanning: same files found on Windows and on gl-calcs
 
 Some files were found on a Windows test run but not by the cron job on gl-calcs, or the other way
@@ -354,7 +388,6 @@ Medium:
 
 - [#21](https://github.com/holukas/dataflow/issues/21) Rawfunc problems: gain/offset re-applied to
   derived variables, silent skips, crashes for other sites
-- Speed: [#39](https://github.com/holukas/dataflow/issues/39) line-protocol serialization
 
 Low:
 
@@ -366,7 +399,6 @@ Low:
   on the Linux mount (check first)
 - [#37](https://github.com/holukas/dataflow/issues/37) Check the production output folder in
   `dirs.yaml` (configs repo) (*quick*)
-- Speed: [#45](https://github.com/holukas/dataflow/issues/45) (rest) per-variable `copy()`, `dropna`
 
 ## v0.23.0 | 5 Nov 2026
 

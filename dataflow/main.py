@@ -22,6 +22,11 @@ import pandas as pd
 from influxdb_client import InfluxDBClient
 from influxdb_client import WriteOptions
 from influxdb_client.client.exceptions import InfluxDBError
+from influxdb_client.client.write.dataframe_serializer import data_frame_to_list_of_points
+# Escape tables of influxdb-client, so the lines built in _line_protocol are escaped exactly
+# like the lines the client builds from a DataFrame
+from influxdb_client.client.write.point import _ESCAPE_KEY, _ESCAPE_MEASUREMENT, _ESCAPE_STRING
+from influxdb_client.client.write_api import PointSettings
 from pandas import DataFrame
 from urllib3.exceptions import MaxRetryError
 from single_source import get_version
@@ -91,6 +96,132 @@ _FILE_SPECIFIC_WRITE_ERRORS = (400, 413, 422)
 
 class RunError(Exception):
     """The run cannot start, e.g. a config or a folder is missing"""
+
+
+# --- Line protocol (issue #39) ---------------------------------------------------------
+# Before, each variable was written as a DataFrame with one column per tag, and
+# influxdb-client built the line protocol row by row (about 63 ms per variable with
+# 8640 rows, 12 ms without tags). The tags are the same in all rows (except gain/offset
+# series from rawfuncs), so _line_protocol builds the tag part once per variable. The
+# lines must be exactly the ones the client built from the DataFrame (same tag order,
+# escaping, number and timestamp format), otherwise the database would get new series.
+# The rules below copy influxdb-client 1.50.0 (DataframeSerializer), including its quirks:
+#   - tags are sorted by key
+#   - a tag column without NaN/None is escaped with _ESCAPE_KEY; an empty string value is
+#     written as 'nan' (the client replaces '' with NaN after deciding the format)
+#   - a tag column with NaN/None: those rows (and '') leave the tag out, the other values
+#     are escaped with _ESCAPE_STRING (no escaping of ' ', ',' and '=')
+#   - field: str() of the Python value ('i' suffix for integers), time: int(ns / 1e9)
+
+_TAGS_SORTED = sorted(tags)
+
+
+def _align_like_setitem(series: pd.Series, index: pd.Index) -> pd.Series:
+    """The values that 'df[col] = series' stores in a frame with this index
+
+    Same index: unchanged. Otherwise (e.g. data times a gain series with other
+    timestamps) aligned to the index, missing values are NaN.
+    """
+    return series if series.index.equals(index) else series.reindex(index)
+
+
+def _line_protocol_tag(key: str, value, index: pd.Index):
+    """Tag part ',key=value' as the client writes it for the tag column 'df[key] = value'
+
+    Returns one string for all rows, or a list with one string per row of 'index' ('' for
+    rows without the tag), e.g. for a gain series from a rawfunc.
+    """
+    k = str(key).translate(_ESCAPE_KEY)
+    # Fast paths for the usual scalar values (same result as the general rule below)
+    if type(value) is str:
+        return f",{k}=nan" if value == '' else f",{k}={value.translate(_ESCAPE_KEY)}"
+    if type(value) is int:
+        return f",{k}={value}"
+    if type(value) is float:
+        return '' if np.isnan(value) else f",{k}={value}"
+
+    # General rule: build the column like 'df[key] = value' and apply the client's rules
+    constant = not isinstance(value, pd.Series)
+    if constant:
+        tmp = pd.DataFrame(index=pd.RangeIndex(1))
+        tmp[key] = value
+        col = tmp[key]
+    else:
+        col = _align_like_setitem(value, index)
+    has_null = bool(col.isnull().any())
+    segments, cache = [], {}
+    for v in col:  # Python values, like the client gets them
+        ckey = (type(v), v)  # With the type: 1, 1.0 and True are equal keys, but not equal text
+        try:
+            seg = cache.get(ckey)
+        except TypeError:  # Not hashable
+            seg = ckey = None
+        if seg is None:
+            if isinstance(v, str) and v == '':
+                v = np.nan  # The client replaces '' with NaN in tag columns
+            if has_null:
+                seg = '' if pd.isna(v) else f",{k}={str(v).translate(_ESCAPE_STRING)}"
+            else:
+                seg = f",{k}={str(v).translate(_ESCAPE_KEY)}"
+            if ckey is not None:
+                cache[ckey] = seg
+        segments.append(seg)
+    if constant:
+        return segments[0]
+    return segments
+
+
+def _line_protocol_client(measurement: str, field: str, values: pd.Series, tagvalues: dict) -> list[str]:
+    """Lines built by influxdb-client from a DataFrame, like the write before issue #39
+
+    Used by _line_protocol for cases it does not build itself (not expected in practice).
+    """
+    var_df = values.to_frame(name=field)
+    for tag in tags:
+        var_df[tag] = tagvalues[tag]
+    return data_frame_to_list_of_points(var_df, PointSettings(), 's',
+                                        data_frame_measurement_name=measurement,
+                                        data_frame_tag_columns=tags)
+
+
+def _line_protocol(measurement: str, field: str, values: pd.Series, tagvalues: dict) -> list[str]:
+    """Line protocol for one variable, timestamp precision seconds
+
+    'values': the data without NaN, with a DatetimeIndex; 'tagvalues': value of each tag
+    in 'tags' (scalar, or a series aligned to 'values'). The lines are byte for byte the
+    lines influxdb-client builds when the same data is written as a DataFrame with one
+    column per tag (write(record=df, data_frame_measurement_name=measurement,
+    data_frame_tag_columns=tags, write_precision='s')).
+    """
+    dtype = values.dtype
+    if (not isinstance(field, str) or field in tags or not isinstance(dtype, np.dtype)
+            or dtype.kind not in 'fiub'):
+        # A field named like a tag, a field name that is not a string, or data that is not
+        # a plain number (would be a string field): let the client build the lines
+        return _line_protocol_client(measurement, field, values, tagvalues)
+    if values.empty:
+        return []
+
+    index = values.index
+    # Timestamps like the client: UTC if without time zone, int(ns / 1e9). The client calls
+    # pd.to_datetime(index, unit='s'), which returns a DatetimeIndex unchanged (but slowly)
+    ts = index if isinstance(index, pd.DatetimeIndex) else pd.to_datetime(index, unit='s')
+    if ts.tzinfo is None:
+        ts = ts.tz_localize('UTC')
+    seconds = (ts.as_unit('ns').asi8 / 1e9).astype(np.int64).tolist()
+    numbers = values.to_numpy().tolist()  # Python float/int/bool, str() like in the client
+    suffix = 'i' if dtype.kind in 'iu' else ''
+
+    measurement = str(measurement).translate(_ESCAPE_MEASUREMENT)
+    fieldkey = field.translate(_ESCAPE_KEY)
+    segments = [_line_protocol_tag(key=tag, value=tagvalues[tag], index=index) for tag in _TAGS_SORTED]
+    if all(isinstance(s, str) for s in segments):
+        head = f"{measurement}{''.join(segments)} {fieldkey}="
+        return [f"{head}{v}{suffix} {t}" for v, t in zip(numbers, seconds)]
+    # Some tags change between rows (gain/offset from rawfuncs)
+    columns = [s if isinstance(s, list) else [s] * len(index) for s in segments]
+    return [f"{measurement}{''.join(row)} {fieldkey}={v}{suffix} {t}"
+            for row, v, t in zip(zip(*columns), numbers, seconds)]
 
 
 def _is_windows_path(path) -> bool:
@@ -785,56 +916,48 @@ class DataFlow:
                     #     original units ('raw_units') in df.
                     varcol = 'raw_varname' if not filetypeconf['data_special_format'] == '-ICOSSEQ-' else 'field'
                     varcol = (newvar[varcol], newvar['raw_units'])  # Column name to access var in df
-                    var_df = df[[varcol]].copy()
+                    # The column as a series, without a copy: multiply() and add() return
+                    # new series, df is not changed (issue #45)
+                    vardata = df[varcol]
+                    varindex = vardata.index
 
                     # Apply gain (gain = 1 (float) if no gain is specified in filetype settings)
-                    var_df[varcol] = var_df[varcol].multiply(newvar['gain'])
-
-                    # Add offset (offset = 0 if no offset is specified in filetype settings)
-                    var_df[varcol] = var_df[varcol].add(newvar['offset'])
+                    # and add offset (offset = 0 if no offset is specified in filetype settings).
+                    # Always, also for 1 and 0: this makes the field float64 (see CLAUDE.md).
+                    # A gain/offset series from a rawfunc is aligned to the data like a
+                    # column assignment (df[col] = series) did before.
+                    vardata = _align_like_setitem(vardata.multiply(newvar['gain']), varindex)
+                    vardata = _align_like_setitem(vardata.add(newvar['offset']), varindex)
 
                     # Ignore data after the datetime given for `ignore_after`, and data in the
                     # period given for `ignore_between`. Both are applied if both are set
                     # (before, only `ignore_after` was applied then, issue #23).
                     if newvar['ignore_after'] or newvar['ignore_between']:
-                        current_timezone = var_df.index[0].tz
+                        current_timezone = vardata.index[0].tz
 
                         if newvar['ignore_after']:
                             lastalloweddate = pd.to_datetime(newvar['ignore_after'], format='%Y-%m-%d %H:%M:%S')
                             lastalloweddate = lastalloweddate.tz_localize(current_timezone)
-                            var_df = var_df.loc[var_df.index <= lastalloweddate]
+                            vardata = vardata.loc[vardata.index <= lastalloweddate]
 
-                        if newvar['ignore_between'] and not var_df.empty:
+                        if newvar['ignore_between'] and not vardata.empty:
                             firstignoreddate = pd.to_datetime(newvar['ignore_between'][0], format='%Y-%m-%d %H:%M:%S')
                             lastignoreddate = pd.to_datetime(newvar['ignore_between'][1], format='%Y-%m-%d %H:%M:%S')
                             firstignoreddate = firstignoreddate.tz_localize(current_timezone)
                             lastignoreddate = lastignoreddate.tz_localize(current_timezone)
-                            mask = (var_df.index >= firstignoreddate) & (var_df.index <= lastignoreddate)
+                            mask = (vardata.index >= firstignoreddate) & (vardata.index <= lastignoreddate)
                             if mask.any():
-                                var_df = var_df.loc[~mask]
+                                vardata = vardata.loc[~mask]
 
-                    # Remove units row (units stored as tag)
-                    var_df.columns = var_df.columns.droplevel(1)
-
-                    # 'var_df' currently has only one column containing the variable data.
-                    # Get name of the column so we can rename it
-                    varcol = var_df.iloc[:, 0].name
-                    var_df = var_df.rename(columns={varcol: newvar['field']}, inplace=False)
-
-                    # Remove empty rows
-                    var_df = var_df.dropna(inplace=False)
-
-                    # Add tags as columns
-                    # Some tags in newvar are already stored as complete series, e.g. from rawfunc.
-                    for tag in tags:
-                        var_df[tag] = newvar[tag]
-                    var_df['varname'] = newvar['field']  # Store 'field' ('_field' in influxdb) also as tag
+                    # Remove empty rows (no copy if there are none)
+                    if vardata.hasnans:
+                        vardata = vardata.dropna()
 
                     # Log file only: one line per variable
                     _action = "upload" if self.ingest else "dry run, not uploaded"
                     self.log.debug(f"{ftag} var {counter}/{numvars} {_action}: {newvar['raw_varname']} -> "
                                    f"{newvar['field']} [{newvar['units']}] measurement={newvar['measurement']} "
-                                   f"n={len(var_df)} bucket={newvar['db_bucket']}")
+                                   f"n={len(vardata)} bucket={newvar['db_bucket']}")
                     if newvar['units'] == '-not-defined-':
                         # For reports 3-4 and 3-5: which unit is missing in units.yaml, and where
                         # it comes from (filetype config or file header)
@@ -844,19 +967,23 @@ class DataFlow:
                             site=self.site, datatype=self.datatype, filegroup=self.filegroup,
                             filetype=config_filetype, raw_varname=newvar['raw_varname'], field=newvar['field'],
                             measurement=newvar['measurement'], unit=_unit, source=_source, filename=filename,
-                            first_date=var_df.index[0] if len(var_df) else None,
-                            last_date=var_df.index[-1] if len(var_df) else None))
+                            first_date=vardata.index[0] if len(vardata) else None,
+                            last_date=vardata.index[-1] if len(vardata) else None))
 
                     if self.ingest:
-                        # Write to db. Each row of var_df is one point (one line of line
-                        # protocol), counted to check later that all points were written.
-                        with self._write_lock:
-                            self.writes['points_sent'] += len(var_df)
-                        write_api.write(newvar['db_bucket'],
-                                        record=var_df,
-                                        data_frame_measurement_name=newvar['measurement'],
-                                        data_frame_tag_columns=tags,
-                                        write_precision='s')
+                        # Write to db as line protocol (issue #39), one line per value. The
+                        # 'field' ('_field' in influxdb) is also stored as tag 'varname'.
+                        # Some tags in newvar are complete series, e.g. gain from a rawfunc.
+                        tagvalues = {tag: newvar[tag] for tag in tags}
+                        tagvalues['varname'] = newvar['field']
+                        lines = _line_protocol(measurement=newvar['measurement'], field=newvar['field'],
+                                               values=vardata, tagvalues=tagvalues)
+                        # The batching write api sends each line as one item; the callbacks
+                        # count lines (_count_points) to check later that all were written.
+                        if lines:
+                            with self._write_lock:
+                                self.writes['points_sent'] += len(lines)
+                            write_api.write(newvar['db_bucket'], record=lines, write_precision='s')
                     filestats['uploaded'] += 1
                 else:
                     # Not listed in the log, see report 3-3_*_varscanner_vars_not_greenlit.csv
