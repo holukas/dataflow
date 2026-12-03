@@ -50,7 +50,13 @@ def get_args():
                         help="Consider newest files only, 0 means keep all files, e.g. 3 means keep 3 newest files. "
                              "Is applied after FILELIMIT was considered.")
 
-    # TODO hier weiter: add arg for testupload
+    parser.add_argument('--dry-run', action='store_true',
+                        help="Scan and read all files and write all reports (e.g. 3-4_*_units_missing.csv), "
+                             "but write nothing to the database. Does not connect to the database and "
+                             "does not need the database settings (dbconf.yaml).")
+    parser.add_argument('--test-upload', action='store_true',
+                        help="Upload to the test bucket 'a' instead of the bucket of the site "
+                             "(<site>_<datatype>).")
 
     args = parser.parse_args()
     return args

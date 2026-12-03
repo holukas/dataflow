@@ -195,7 +195,22 @@ optional arguments:
                         File limit, 0 corresponds to no limit. (default: 0)                                                                                          
   -n NEWESTFILES, --newestfiles NEWESTFILES                                                                                                                          
                         Consider newest files only, 0 means keep all files, e.g. 3 means keep 3 newest files. Is applied after FILELIMIT was considered. (default: 0)
+  --dry-run             Scan and read all files and write all reports (e.g. 3-4_*_units_missing.csv), but write nothing to the
+                        database. Does not connect to the database and does not need the database settings (dbconf.yaml).
+  --test-upload         Upload to the test bucket 'a' instead of the bucket of the site (<site>_<datatype>).
 ```
+
+### Test a run without uploading (`--dry-run`)
+
+`--dry-run` runs everything except the upload: files are scanned, read and checked, and all reports
+are written to the run folder. It does not connect to the database. Use it e.g. after installing a
+new version on gl-calcs, with the same arguments as the cronjob:
+
+```bash
+dataflow ch-ls2 processed mount 20_ec_fluxes /home/holukas/source_code/configs -y 2026 --dry-run
+```
+
+`--test-upload` uploads to the test bucket `a` instead of the real bucket.
 
 ### Example for starting the script on a Linux computer
 
@@ -255,8 +270,8 @@ A unit that is not a key in `units.yaml` is uploaded with `units=-not-defined-`.
 added to `units.yaml` later, a new upload creates a second series next to the `-not-defined-` one.
 To find such units before uploading:
 
-1. Run a scan without upload: `local_run.py` with `INGEST = False` for the sites and filegroups to
-   check. Each run writes `3-4_*_units_missing.csv` (one row per unit) and
+1. Run a scan without upload for the sites and filegroups to check: the CLI with `--dry-run`
+   (e.g. on gl-calcs, where all data is mounted), or `local_run.py` with `INGEST = False`. Each run writes `3-4_*_units_missing.csv` (one row per unit) and
    `3-5_*_units_missing_vars.csv` (one row per variable) if units are missing.
 2. Combine all runs and check the configs:
 

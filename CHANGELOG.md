@@ -221,6 +221,18 @@ real files), and dry runs (`ingest=False`) of 3 filegroups with broken files.
   `dataflow.local_run.calls.run_dataflow_process`), and `local_run.py` lists the filegroups with a
   non-zero exit code and exits with the highest one.
 
+### New CLI options `--dry-run` and `--test-upload`
+
+- `--dry-run`: scans and reads all files and writes all reports (e.g. the missing-units reports
+  `3-4_*`/`3-5_*`), but writes nothing to the database. Before, a run without upload was only
+  possible with `local_run.py` (`ingest=False`). Use it to test a new version on gl-calcs with the
+  cronjob arguments, and for the units scan of all sites on gl-calcs.
+- `--test-upload`: uploads to the test bucket `a` (as `testupload=True` in `local_run.py`).
+- A dry run (CLI `--dry-run` or `ingest=False`) no longer creates a database client and no longer
+  reads the database settings (`dbconf.yaml`), so it can also run where the database settings are
+  not available. Before, the client was created but not used (one item of
+  [#29](https://github.com/holukas/dataflow/issues/29)).
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue

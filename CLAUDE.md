@@ -33,7 +33,9 @@ Run the CLI (positional args, then options):
 
 ```bash
 # via the installed console script (pipx) — entry point is dataflow:main.main
-dataflow <site> <datatype> <access> <filegroup> <dirconf> [-y YEAR] [-m MONTH] [-l FILELIMIT] [-n NEWESTFILES]
+dataflow <site> <datatype> <access> <filegroup> <dirconf> [-y YEAR] [-m MONTH] [-l FILELIMIT] [-n NEWESTFILES] [--dry-run] [--test-upload]
+# --dry-run = ingest=False: full scan/read/reports, no database client, dbconf.yaml not read
+# --test-upload = testupload=True: upload to bucket 'a'
 
 # or directly from source
 python ./dataflow/main.py ch-aws raw mount 10_meteo /home/holukas/source_code/configs -y 2023 -n 10
@@ -53,10 +55,10 @@ There is **no test suite** in this repo.
 
 For manual uploads from a dev machine, edit and run `dataflow/local_run/local_run.py`. Site/filegroup
 blocks are toggled by commenting/uncommenting; it launches one `multiprocessing.Process` per filegroup
-via `dataflow/local_run/calls.py` → `run_dataflow()`. It exposes extra flags not on the CLI:
-`testupload` (upload to the `a` bucket instead of the real one), `nrows` (limit rows per file), and
-`ingest` (set `False` to run the full scan/parse pipeline but skip the actual DB write — useful for
-fast dry runs).
+via `dataflow/local_run/calls.py` → `run_dataflow()`. Its flags: `testupload` (upload to the `a`
+bucket instead of the real one, CLI `--test-upload`), `ingest` (set `False` to run the full
+scan/parse pipeline but skip the DB — no client is created and `dbconf.yaml` is not read; CLI
+`--dry-run`), and `nrows` (limit rows per file, not on the CLI).
 
 ## Configuration lives OUTSIDE this repo
 

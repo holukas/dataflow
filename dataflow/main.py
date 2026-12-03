@@ -295,12 +295,10 @@ class DataFlow:
 
         """
 
-        # Establish connection to database
-        # self.dbc = dbcInflux(dirconf=str(self.dirconf))
-
+        # Database client and write api only for uploads. A dry run (ingest=False) does
+        # not create them, so it never connects to the database.
         self.client = InfluxDBClient(url=self.conf_db['url'], token=self.conf_db['token'], org=self.conf_db['org'],
-                                     timeout=999_000, enable_gzip=True)
-        # self.client = get_client(conf_db=self.conf_db)
+                                     timeout=999_000, enable_gzip=True) if self.ingest else None
 
         # Messages of the database client (retries, failed batches) go to the log file
         # of this run instead of stderr. Failed writes are also counted by the write
@@ -312,7 +310,7 @@ class DataFlow:
         lib_propagate = lib_logger.propagate
         lib_logger.propagate = False
 
-        write_api = self._open_write_api()
+        write_api = self._open_write_api() if self.ingest else None
         try:
             n_files = len(self.filescanner_filetypes_df)
             for file_num, (file_ix, file_info) in enumerate(self.filescanner_filetypes_df.iterrows(), start=1):
@@ -343,8 +341,10 @@ class DataFlow:
             # for batches that are still retrying, then drops them without a callback.
             if self.ingest and self.writes['points_sent']:
                 self.log.debug("Waiting for the remaining database writes ...")
-            write_api.close()
-            self.client.close()
+            if write_api is not None:
+                write_api.close()
+            if self.client is not None:
+                self.client.close()
             if self.ingest:
                 self._check_run_writes()
             for h in lib_handlers:
@@ -1510,7 +1510,8 @@ class DataFlow:
             raise RunError(f"No filetype configs (*.yaml) in {_dir_filegroups}")
         conf_unitmapper = read_configfile(config_file=_path_file_unitmapper)
         conf_dirs = read_configfile(config_file=_path_file_dirs)
-        conf_db = read_configfile(config_file=_path_file_dbconf)
+        # Database settings only for uploads: a dry run does not connect to the database
+        conf_db = read_configfile(config_file=_path_file_dbconf) if self.ingest else None
         return conf_filetypes, conf_unitmapper, conf_dirs, conf_db
 
     def _create_outdir_run(self, rootdir: Path) -> Path:
@@ -1695,7 +1696,9 @@ def main():
                             year=args.year,
                             month=args.month,
                             filelimit=args.filelimit,
-                            newestfiles=args.newestfiles)
+                            newestfiles=args.newestfiles,
+                            testupload=args.test_upload,
+                            ingest=not args.dry_run)
     except RunError as e:
         # Raised before the run log exists, so only on the console (stderr)
         print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} ERROR: dataflow {args.site} {args.datatype} "
