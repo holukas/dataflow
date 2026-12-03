@@ -233,6 +233,21 @@ real files), and dry runs (`ingest=False`) of 3 filegroups with broken files.
   not available. Before, the client was created but not used (one item of
   [#29](https://github.com/holukas/dataflow/issues/29)).
 
+### `-ICOSSEQ-`: no more lost rows when two locations share a timestamp
+
+`-ICOSSEQ-` files (CH-DAV profile `30_profile_ghg` and chambers `40_chambers_ghg`, IRGA and QCL)
+have one row per location. When two locations had a row with the same timestamp (e.g. logged in
+the same second at a location switch), only the row of the last location was kept and the values
+of the other locations at that timestamp were not uploaded. These rows are now combined into one
+row per timestamp, so all values are uploaded (in `special_format_icosseq`,
+[#27](https://github.com/holukas/dataflow/issues/27)).
+
+- Files without shared timestamps give exactly the same data as before.
+- If one location has more than one row with the same timestamp, the last row in the file is kept
+  (as before for all files, but now in file order).
+- Uploading files again adds the values that were missing; existing values are overwritten with
+  the same values (same series, no new tags).
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -260,8 +275,6 @@ Medium:
 
 Low:
 
-- [#27](https://github.com/holukas/dataflow/issues/27) -ICOSSEQ-: rows of a location can be lost when
-  two locations share a timestamp
 - [#29](https://github.com/holukas/dataflow/issues/29) Small logic fixes, checklist (*quick*)
 - [#30](https://github.com/holukas/dataflow/issues/30) Fragile filedate parsing; headerless files
   with `data_vars_from`

@@ -42,9 +42,13 @@ def special_format_icosseq(df, filetype) -> pd.DataFrame:
 
     # Convert data structure
     # Loop over data subsets of unique locations and collect all in df
-    locations_df = pd.DataFrame()
+    loc_dfs = []
     for loc in locations:
         _loc_df = df.loc[df[locs_col] == loc, :]
+
+        # One row per timestamp and location: if a location has more than one row
+        # with the same timestamp, keep the last one (as _format_data does for all files)
+        _loc_df = _loc_df[~_loc_df.index.duplicated(keep='last')]
 
         # If chambers, add vertical position index 0 (measured at zero height/depth)
         if origin == 'CMB':
@@ -71,11 +75,20 @@ def special_format_icosseq(df, filetype) -> pd.DataFrame:
 
         # Make header with variable names
         _loc_df.columns = renamedcols
-        locations_df = pd.concat([locations_df, _loc_df], axis=0)
+        loc_dfs.append(_loc_df)
+    locations_df = pd.concat(loc_dfs, axis=0) if loc_dfs else pd.DataFrame()
 
     # Remove string cols w/ location info, e.g. LOCATION_X_X_X
     subsetcols = [col for col in locations_df if locs_col not in col]
     locations_df = locations_df[subsetcols]
+
+    # Two locations can have a row with the same timestamp, e.g. when both are logged
+    # in the same second. Each location has its own columns, so these rows are combined
+    # into one row per timestamp. Without this, _format_data keeps only the last row
+    # per timestamp and the values of all other locations at that timestamp are lost
+    # (issue #27). Files without shared timestamps are not changed.
+    if locations_df.index.has_duplicates:
+        locations_df = locations_df.groupby(level=0, sort=False, dropna=False).first()
 
     # Set the collected and converted data as main data
     df = locations_df
