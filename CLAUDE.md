@@ -89,7 +89,11 @@ naming pattern, e.g. `DAV10-RAW-PA-202112020000-TOA5-DAT-10S`) defines how to re
 kind of file:
 - recognition: `filetype_id` (fnmatch pattern(s)), `filetype_dateparser` (strptime pattern(s), or
   `get_from_filepath`, or `false` to use file mtime), `filetype_valid_from`/`filetype_valid_to`
-  (date range the filetype applies to), `can_be_used_by_filescanner`.
+  (date range the filetype applies to), `can_be_used_by_filescanner`. A strptime pattern is parsed
+  from the **start** of the filename, only the first `filedate_length(pattern)` characters (the
+  length of a date written with the pattern, `funcs.py`), so the filename can go on after the date
+  part (e.g. `Davos10Min-%Y%m%d-`). Hence only fixed-width directives are allowed, each at most once:
+  `FILEDATE_DIRECTIVES` (`%Y %y %m %d %H %M %S %j %b %%`); the config check rejects others.
 - reading: `data_delimiter`, `data_skiprows`, `data_headerrows`, `data_timestamp_column`,
   `data_timestamp_format`, `data_build_timestamp`, `data_na_values`, `filetype_gzip`, `data_encoding`,
   `data_special_format`, `data_raw_freq`, `data_keep_good_rows`/`data_remove_bad_rows`.
@@ -104,6 +108,8 @@ kind of file:
   another filetype's `data_vars`, `data_vars_select` (fnmatch patterns) keeps only matching vars,
   `data_vars_field_suffix` appends a suffix to every `field: false` var. Used for CH-LS2, which has
   three EddyPro L0 runs (`IRGA75` → generic filetype; `MGA4-COS` → `_MGA4` suffix; `MGA4-N2O`).
+  `data_vars_from` is not allowed for files without header rows (`data_headerrows: false`): their
+  column names come from the order of `data_vars`, which the reuse does not keep.
 
 See `_detect_filetype` in `filescanner.py` and the `FileTypeReader` constructor for the full set of
 keys consumed. The allowed keys are listed in `filetypereader/funcs.py` (`FILETYPE_REQUIRED`,
