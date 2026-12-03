@@ -7,11 +7,17 @@ import logging
 import os
 import pathlib
 import re
-import time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from numpy import arange
+
+# Time zone of the file modification times (column 'filemtime', and the filedate of filetypes
+# with 'filetype_dateparser: false'). Fixed, so that a run on gl-calcs gives the same times as a
+# run on Windows, whatever time zone the server uses. Windows has no time zone database, there
+# it comes from the 'tzdata' package (a dependency of pandas on Windows).
+MTIME_TZ = ZoneInfo('Europe/Zurich')
 
 # Folder names that give the filedate for 'filetype_dateparser: get_from_filepath', '.../YYYY/MM/file'
 PATTERN_MONTH = re.compile('^(0[1-9]|1[012])$')
@@ -31,6 +37,9 @@ class FileScanner:
                'db_bucket', 'filemtime',
                'id',
                'data_version', 'special_format']
+
+    # Modification time in seconds since 1970 (UTC), only used to sort for 'newestfiles'
+    _mtime_col = '_mtime_s'
 
     # Filename identifiers of special formats
     special_formats = [
@@ -112,7 +121,7 @@ class FileScanner:
 
     def _build_df(self, rows: list) -> pd.DataFrame:
         """Results table from the found files, all columns with dtype object, keys missing in a row are NaN"""
-        return pd.DataFrame(rows, columns=self.columns, dtype=object)
+        return pd.DataFrame(rows, columns=self.columns + [self._mtime_col], dtype=object)
 
     def get_results(self) -> pd.DataFrame:
         return self.filescanner_df
@@ -302,13 +311,14 @@ class FileScanner:
                     self._add_unreadable(path=filepath, error=e)
                     continue
 
+                mtime_s, mtime = self._mtime(st_mtime_ns=_stat.st_mtime_ns)
                 newfile = dict(site=self.site,
                                filegroup=self.filegroup,
                                filename=filename,
                                filepath=filepath,
                                filesize=_stat.st_size,
-                               filemtime=self._mtime(st_mtime=_stat.st_mtime))
-                mtime = dt.datetime.strptime(newfile['filemtime'], '%Y-%m-%d %H:%M:%S')
+                               filemtime=mtime.strftime('%Y-%m-%d %H:%M:%S'))
+                newfile[self._mtime_col] = mtime_s
                 newfile = self._detect_filetype(newfile=newfile, mtime=mtime)
                 rows.append(newfile)
                 self.logger.debug(f"Found file #{len(rows)}: {newfile['filepath']}  "
@@ -323,7 +333,7 @@ class FileScanner:
         rows = self._scan()
 
         # All keys of the found files must be columns of the results table (checked once)
-        unknown_keys = set().union(*rows) - set(self.columns)
+        unknown_keys = set().union(*rows) - set(self.columns + [self._mtime_col])
         if unknown_keys:
             raise Warning(f"Not all required keys were found in filescanner dataframe: {sorted(unknown_keys)}")
         self.filescanner_df = self._build_df(rows=rows)
@@ -339,10 +349,12 @@ class FileScanner:
         # Keep newest files
         if self.newestfiles > 0:
             # Changed in v0.9.0: 10 newest files detected by modification time instead of filedate
-            # Files with the same modification time (common after copying many files) are
-            # sorted by name and path, so the same files are kept on Windows and Linux.
+            # Files with the same modification time (to the second, common after copying many
+            # files) are sorted by name and path, so the same files are kept on Windows and Linux.
+            # Sorted by the time in seconds since 1970, not by the text in 'filemtime', which
+            # repeats in the hour when daylight saving time ends.
             self.filescanner_df = self.filescanner_df.sort_values(
-                by=['filemtime', 'filename', 'filepath'], ascending=[False, True, True],
+                by=[self._mtime_col, 'filename', 'filepath'], ascending=[False, True, True],
                 kind='stable', key=self._sort_key)
             self.filescanner_df = self.filescanner_df.head(self.newestfiles)
             self.logger.debug(f"Keeping the {self.newestfiles} newest of {self.n_found} files "
@@ -351,16 +363,24 @@ class FileScanner:
         # Sort by filename, files with the same name in different folders by path
         self.filescanner_df = self.filescanner_df.sort_values(
             by=['filename', 'filepath'], kind='stable', key=self._sort_key)
+        self.filescanner_df = self.filescanner_df.drop(columns=self._mtime_col)
 
         # Reset index, starting at 1
         self.filescanner_df.index = arange(1, len(self.filescanner_df) + 1)
 
-    @staticmethod
-    def _sort_key(col: pd.Series) -> pd.Series:
+    @classmethod
+    def _sort_key(cls, col: pd.Series) -> pd.Series:
         """Sort as text, paths with '/' as separator, so that the order is the same on Windows and Linux"""
+        if col.name == cls._mtime_col:
+            return col.astype('int64')
         return col.astype(str).str.replace('\\', '/', regex=False)
 
     @staticmethod
-    def _mtime(st_mtime: float) -> str:
-        """File modification time"""
-        return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(st_mtime))
+    def _mtime(st_mtime_ns: int) -> tuple[int, dt.datetime]:
+        """File modification time: seconds since 1970 (UTC), and the time in MTIME_TZ without time zone
+
+        Whole seconds (rounded down), like the text in column 'filemtime'.
+        """
+        mtime_s = st_mtime_ns // 1_000_000_000
+        mtime = dt.datetime.fromtimestamp(mtime_s, tz=MTIME_TZ).replace(tzinfo=None)
+        return mtime_s, mtime
