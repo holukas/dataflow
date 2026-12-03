@@ -108,6 +108,8 @@ kind of file:
   another filetype's `data_vars`, `data_vars_select` (fnmatch patterns) keeps only matching vars,
   `data_vars_field_suffix` appends a suffix to every `field: false` var. Used for CH-LS2, which has
   three EddyPro L0 runs (`IRGA75` → generic filetype; `MGA4-COS` → `_MGA4` suffix; `MGA4-N2O`).
+  `data_vars_from` is not allowed for files without header rows (`data_headerrows: false`): their
+  column names come from the order of `data_vars`, which the reuse does not keep.
 
 See `_detect_filetype` in `filescanner.py` and the `FileTypeReader` constructor for the full set of
 keys consumed. The allowed keys are listed in `filetypereader/funcs.py` (`FILETYPE_REQUIRED`,

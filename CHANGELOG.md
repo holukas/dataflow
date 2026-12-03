@@ -360,6 +360,10 @@ filename. This was right only for formats with exactly one `%Y` (4 digits for 2 
   `get_from_filepath`, a format or a list of these. Formats can use only `%Y %y %m %d %H %M %S %j
   %b %%` (fixed width; `%B`, `%f`, `%z` etc. have no fixed width), each at most once (a second `%Y`
   made `strptime` raise an error that stopped the whole run).
+- Config check: `data_vars_from` cannot be used for files without header rows
+  (`data_headerrows: false`). For these files the column names come from the order of `data_vars`,
+  and the `data_vars` built from `data_vars_from` / `data_vars_select` do not keep the column order
+  of the file. Today only files with header rows use `data_vars_from`.
 
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 

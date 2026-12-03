@@ -197,6 +197,13 @@ def _check_filetype(filetype: str, conf: dict, source) -> list:
         problems.append(f"{filetype}: data_special_format '-ALTERNATING-' needs data_keep_good_rows")
     if 'filetype_dateparser' in conf:
         problems += _check_dateparser(filetype=filetype, dateparser=conf['filetype_dateparser'])
+    # Files without header rows get their column names from the order of data_vars. The
+    # data_vars built from data_vars_from (base order, then data_vars_select, then the
+    # explicit entries) do not keep the column order of the file (issue #30).
+    if conf.get('data_vars_from') and 'data_headerrows' in conf and not conf['data_headerrows']:
+        problems.append(f"{filetype}: data_vars_from cannot be used for files without header rows "
+                        f"(data_headerrows: {conf['data_headerrows']!r}), the column names come "
+                        f"from the order of data_vars")
     for key in ('data_vars', 'data_vars2'):
         if key in conf and not isinstance(conf[key], dict):
             problems.append(f"{filetype}: {key} must be a list of variables (name: settings)")
