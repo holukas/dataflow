@@ -277,6 +277,21 @@ real files), and dry runs (`ingest=False`) of 3 filegroups with broken files.
 - Tested offline with the fake database client: the uploads are identical to before (except the
   `TIMESTAMP_START` variable of #47).
 
+### `-ICOSSEQ-`: no more lost rows when two locations share a timestamp
+
+`-ICOSSEQ-` files (CH-DAV profile `30_profile_ghg` and chambers `40_chambers_ghg`, IRGA and QCL)
+have one row per location. When two locations had a row with the same timestamp (e.g. logged in
+the same second at a location switch), only the row of the last location was kept and the values
+of the other locations at that timestamp were not uploaded. These rows are now combined into one
+row per timestamp, so all values are uploaded (in `special_format_icosseq`,
+[#27](https://github.com/holukas/dataflow/issues/27)).
+
+- Files without shared timestamps give exactly the same data as before.
+- If one location has more than one row with the same timestamp, the last row in the file is kept
+  (as before for all files, but now in file order).
+- Uploading files again adds the values that were missing; existing values are overwritten with
+  the same values (same series, no new tags).
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -298,22 +313,14 @@ Medium:
   without a count in the log (duplicate timestamps, values that are not numbers); add the read
   counts (`get_read_stats()`) to report `2-0_*`
 - [#24](https://github.com/holukas/dataflow/issues/24) Config keys are read without defaults
-- Speed: [#39](https://github.com/holukas/dataflow/issues/39) line-protocol serialization,
-  [#43](https://github.com/holukas/dataflow/issues/43) (rest) FileScanner table filled cell by cell,
-  [#44](https://github.com/holukas/dataflow/issues/44) FileScanner stat calls and walk
+- Speed: [#39](https://github.com/holukas/dataflow/issues/39) line-protocol serialization
 
 Low:
 
-- [#27](https://github.com/holukas/dataflow/issues/27) -ICOSSEQ-: rows of a location can be lost when
-  two locations share a timestamp
-- [#29](https://github.com/holukas/dataflow/issues/29) (rest) Small logic fixes in the FileScanner
-  (*quick*)
 - [#30](https://github.com/holukas/dataflow/issues/30) Fragile filedate parsing; headerless files
   with `data_vars_from`
 - [#31](https://github.com/holukas/dataflow/issues/31) Dual import pattern: source runs depend on the
   installed package
-- [#32](https://github.com/holukas/dataflow/issues/32), [#33](https://github.com/holukas/dataflow/issues/33)
-  (rest) Broad `except` clauses and dead code in the FileScanner (*quick*)
 - [#34](https://github.com/holukas/dataflow/issues/34) NAS snapshot or hidden folders may be walked
   on the Linux mount (check first)
 - [#37](https://github.com/holukas/dataflow/issues/37) Check the production output folder in
