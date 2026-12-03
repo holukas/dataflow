@@ -7,10 +7,13 @@ import pandas as pd
 import yaml
 
 
+# Original date/time columns that are used to build the timestamp index (data_build_timestamp)
+ORIG_TIMESTAMP_COLS = ('DOY', 'YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'TIME')
+
+
 def remove_orig_timestamp_cols(df) -> pd.DataFrame:
     """Remove original datetime columns that were used to build the timestamp index."""
-    dropcols = ['DOY', 'YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'TIME']
-    for col in dropcols:
+    for col in ORIG_TIMESTAMP_COLS:
         try:
             df = df.drop(col, axis=1, inplace=False)
         except KeyError as e:

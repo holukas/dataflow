@@ -164,7 +164,11 @@ whole job). Stages:
 
 5. **Cleaning** (`DataFlow._format_data` + helpers in `dataflow/filetypereader/funcs.py`) — sort
    index, drop duplicate timestamps, coerce to numeric, drop bad rows, replace inf with NaN, add a
-   units row to make columns a `(varname, units)` MultiIndex, combine duplicate columns.
+   units row to make columns a `(varname, units)` MultiIndex, combine duplicate columns. Returns
+   `cleanstats` (rows with duplicate timestamps, rows removed by `data_remove_bad_rows`, values that
+   were not numbers, per column), logged by `_log_cleanstats` (console WARNING from 5% or 100, only
+   for duplicates and for columns in `data_vars`). The read and cleaning counts are columns
+   `read_*`/`clean_*` of report `2-0_*`.
 
 ### Key concepts when modifying behavior
 

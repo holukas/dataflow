@@ -292,6 +292,23 @@ row per timestamp, so all values are uploaded (in `special_format_icosseq`,
 - Uploading files again adds the values that were missing; existing values are overwritten with
   the same values (same series, no new tags).
 
+### Rows and values lost while reading and cleaning are in report `2-0`
+
+Before, rows removed while cleaning a file were not counted anywhere: a garbled block of lines
+could leave a gap in the database that neither the log nor the reports showed
+([#22](https://github.com/holukas/dataflow/issues/22), rest; the reading part was done before).
+
+- Report `2-0_*` has new columns per file and dataframe: `read_engine`, `read_rows`,
+  `read_lines_skipped`, `read_timestamp_missing`, `read_timestamp_invalid` (counts of the whole
+  file) and `clean_rows_duplicate_timestamp`, `clean_rows_bad_removed` (`data_remove_bad_rows`),
+  `clean_values_not_numeric` (counts of the dataframe). `n_datarows` is the number of rows left.
+- Log file: one line per file for each count that is not zero, values that are not numbers per
+  column.
+- Console: a warning when 5% of the rows or 100 rows have a duplicate timestamp, or when 5% or 100
+  values of a variable in `data_vars` are not numbers (as for rows lost while reading). Text in
+  columns that are not uploaded and rows removed by `data_remove_bad_rows` are not warned about.
+- The uploaded data does not change.
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -309,9 +326,6 @@ Medium:
 
 - [#21](https://github.com/holukas/dataflow/issues/21) Rawfunc problems: gain/offset re-applied to
   derived variables, silent skips, crashes for other sites
-- [#22](https://github.com/holukas/dataflow/issues/22) (rest) Rows are dropped during cleaning
-  without a count in the log (duplicate timestamps, values that are not numbers); add the read
-  counts (`get_read_stats()`) to report `2-0_*`
 - [#24](https://github.com/holukas/dataflow/issues/24) Config keys are read without defaults
 - Speed: [#39](https://github.com/holukas/dataflow/issues/39) line-protocol serialization
 

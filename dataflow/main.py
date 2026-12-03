@@ -17,6 +17,7 @@ import warnings
 from itertools import chain
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from influxdb_client import InfluxDBClient
 from influxdb_client import WriteOptions
@@ -34,7 +35,7 @@ try:
     from .filetypereader.filetypereader import FileTypeReader
     from .filetypereader.funcs import get_conf_filetypes, read_configfile, remove_unnamed_cols, \
         rename_unnamed_units, add_units_row, remove_index_duplicates, sort_timestamp, sanitize_data, \
-        remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols
+        remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols, ORIG_TIMESTAMP_COLS
     from .common import logger, cli, unitsreport
     from .common.times import make_run_id, DetectFrequency, add_timezone_to_timestamp
     from .rawfuncs import ch_cha, ch_fru, common
@@ -46,7 +47,7 @@ except ImportError:
     from filetypereader.filetypereader import FileTypeReader
     from dataflow.filetypereader.funcs import get_conf_filetypes, read_configfile, remove_unnamed_cols, \
         rename_unnamed_units, add_units_row, remove_index_duplicates, sort_timestamp, sanitize_data, \
-        remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols
+        remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols, ORIG_TIMESTAMP_COLS
     from common import logger, cli, unitsreport
     from common.times import make_run_id, DetectFrequency, add_timezone_to_timestamp
     from rawfuncs import ch_cha, ch_fru, common
@@ -377,9 +378,9 @@ class DataFlow:
             return
 
         # Read data file with config for this filetype
-        file_df = self._readfile(filepath=filepath,
-                                 config_filetype=config_filetype,
-                                 filetypeconf=filetypeconf)
+        file_df, read_stats = self._readfile(filepath=filepath,
+                                             config_filetype=config_filetype,
+                                             filetypeconf=filetypeconf)
 
         # Remove rows that do not contain a timestamp
         no_date = file_df.index.isnull()
@@ -419,6 +420,7 @@ class DataFlow:
             db_bucket=file_info['db_bucket'],
             missed_ids=missed_ids,
             write_api=write_api,
+            read_stats=read_stats,
             ftag=tag)
         self._log_file_result(tag=tag, config_filetype=config_filetype, filestats=filestats)
 
@@ -513,6 +515,39 @@ class DataFlow:
             self.log.error(f"{unconfirmed} of {sent} points were not confirmed by the database "
                            f"(writing was given up when closing the connection).")
 
+    # Console warning for lost rows or values from this share of the rows, or this number
+    # (same thresholds as for rows lost while reading, see FileTypeReader)
+    _WARN_SHARE = 0.05
+    _WARN_COUNT = 100
+
+    def _log_cleanstats(self, ftag: str, df_ix: int, n_dfs: int, n_rows: int, cleanstats: dict,
+                        data_vars: dict) -> None:
+        """Log rows and values removed while cleaning one dataframe (issue #22)
+
+        Log file: all counts. Console: a warning when many rows have a duplicate timestamp,
+        or many values of a variable in data_vars are not numbers. Rows removed by
+        'data_remove_bad_rows' are intended and only go to the log file. Columns that are
+        not in data_vars are not uploaded, text in them is normal.
+        """
+        where = f"{ftag} Dataframe #{df_ix + 1} of {n_dfs}" if n_dfs > 1 else f"{ftag}"
+        n_dup = cleanstats['rows_duplicate_timestamp']
+        if n_dup:
+            msg = f"{where}: {n_dup} rows removed because their timestamp occurs more than once " \
+                  f"(the last row of each timestamp is kept)"
+            self.log.debug(msg)
+            if n_dup >= self._WARN_COUNT or n_dup >= self._WARN_SHARE * (n_rows + n_dup):
+                self.log.warning(msg)
+        if cleanstats['rows_bad_removed']:
+            self.log.debug(f"{where}: {cleanstats['rows_bad_removed']} rows removed by data_remove_bad_rows")
+        for col, n in cleanstats['not_numeric_per_column'].items():
+            msg = f"{where}: {n} value{'s' if n != 1 else ''} of column {col} not a number, " \
+                  f"set to missing (NaN)"
+            self.log.debug(msg)
+            rawname = col[0] if isinstance(col, tuple) else col
+            if (data_vars and rawname in data_vars) and \
+                    (n >= self._WARN_COUNT or n >= self._WARN_SHARE * n_rows):
+                self.log.warning(msg)
+
     def _skip_file(self, tag: str, reason: str) -> None:
         """Log a skipped file (console warning) and count it for the run summary"""
         self.stats['files_skipped'] += 1
@@ -602,15 +637,20 @@ class DataFlow:
         return data_raw_freq
 
     def _loop_file_dataframes(self, filename, file_df, filetypeconf, config_filetype,
-                              db_bucket, missed_ids, write_api, ftag: str = '') -> dict:
+                              db_bucket, missed_ids, write_api, read_stats: dict = None,
+                              ftag: str = '') -> dict:
         """Upload all variables of all dataframes of one file, return counts for the logs"""
+        read_stats = read_stats or {}
 
         filestats = dict(rows=0, first=None, last=None, freqs=[], freq_mismatch=[],
                          uploaded=0, empty=0, not_greenlit=0, rawfunc=0)
 
         # Format data collection, for each df in list
         for df_ix, df in enumerate(file_df):
-            df = self._format_data(df=df, filetypeconf=filetypeconf)
+            df, cleanstats = self._format_data(df=df, filetypeconf=filetypeconf)
+            self._log_cleanstats(ftag=ftag, df_ix=df_ix, n_dfs=len(file_df), n_rows=len(df.index),
+                                 cleanstats=cleanstats,
+                                 data_vars=filetypeconf['data_vars'] if df_ix == 0 else filetypeconf['data_vars2'])
 
             # Skip if the dataframe contains no data at all. Note that 'how="all"' is
             # essential here: with the default 'how="any"' a single all-NaN column (e.g.,
@@ -646,7 +686,17 @@ class DataFlow:
                 'n_vars': len(df.columns),
                 'db_bucket': db_bucket,
                 'special_format': filetypeconf['data_special_format'],
-                'missed_ids': str(missed_ids)
+                'missed_ids': str(missed_ids),
+                # Rows and values lost while reading (counts for the whole file, also for
+                # files with two dataframes) and while cleaning this dataframe (issue #22)
+                'read_engine': read_stats.get('engine'),
+                'read_rows': read_stats.get('rows_read'),
+                'read_lines_skipped': read_stats.get('bad_lines_skipped'),
+                'read_timestamp_missing': read_stats.get('timestamp_missing'),
+                'read_timestamp_invalid': read_stats.get('timestamp_invalid'),
+                'clean_rows_duplicate_timestamp': cleanstats['rows_duplicate_timestamp'],
+                'clean_rows_bad_removed': cleanstats['rows_bad_removed'],
+                'clean_values_not_numeric': cleanstats['values_not_numeric'],
             }
 
             # Collect filedata details info (report 2-0)
@@ -1140,24 +1190,34 @@ class DataFlow:
         file_df = [file_df] if not isinstance(file_df, list) else file_df
         return file_df, missed_ids
 
-    def _format_data(self, df, filetypeconf) -> pd.DataFrame:
+    def _format_data(self, df, filetypeconf) -> tuple[pd.DataFrame, dict]:
+        """Clean one dataframe, return it and the counts of what was removed (issue #22)
+
+        Counts: rows with a timestamp that occurs more than once (the last row is kept),
+        rows removed by 'data_remove_bad_rows', and values that were not numbers and became
+        NaN (per column, see _to_numeric).
+        """
 
         # Sort index of collected data
         df = sort_timestamp(df=df)
 
         # Remove duplicate entries (same timestamp)
+        n_rows = len(df.index)
         df = remove_index_duplicates(data=df, keep='last')
+        rows_duplicate_timestamp = n_rows - len(df.index)
 
         # Make all data numeric (float64), values that are not numbers become NaN
-        df = self._to_numeric(df=df)
+        df, not_numeric = self._to_numeric(df=df)
 
         # Remove bad data rows
         badrows_col = None if not filetypeconf['data_remove_bad_rows'] \
             else filetypeconf['data_remove_bad_rows'][0]  # Col used to identify rows w/ bad data
         badrows_ids = None if not filetypeconf['data_remove_bad_rows'] \
             else filetypeconf['data_remove_bad_rows'][1:]  # ID(s) used to identify rows w/ bad data
+        n_rows = len(df.index)
         if badrows_ids:
             df = remove_bad_data_rows(df=df, badrows_col=badrows_col, badrows_ids=badrows_ids)
+        rows_bad_removed = n_rows - len(df.index)
 
         # Sanitize data, replace inf/-inf with np.nan
         df = sanitize_data(df)
@@ -1172,35 +1232,50 @@ class DataFlow:
         df = combine_duplicate_cols(df=df)
         df = remove_unnamed_cols(df=df)
 
-        return df
+        cleanstats = dict(rows_duplicate_timestamp=rows_duplicate_timestamp,
+                          rows_bad_removed=rows_bad_removed,
+                          values_not_numeric=sum(not_numeric.values()),
+                          not_numeric_per_column=not_numeric)
+        return df, cleanstats
 
-    def _readfile(self, filepath, config_filetype, filetypeconf):
-        # Read data of current file
+    def _readfile(self, filepath, config_filetype, filetypeconf) -> tuple[pd.DataFrame, dict]:
+        """Read one data file, return the data and the read counts (rows read, lines
+        skipped by pandas, rows with a missing or invalid timestamp)"""
         self.log.debug(f"Reading file {filepath} with filetype {config_filetype} ...")
-        file_df = FileTypeReader(filepath=filepath,
-                                 filetype=config_filetype,
-                                 filetypeconf=filetypeconf,
-                                 nrows=self.nrows,
-                                 logger=self.log).get_data()
+        reader = FileTypeReader(filepath=filepath,
+                                filetype=config_filetype,
+                                filetypeconf=filetypeconf,
+                                nrows=self.nrows,
+                                logger=self.log)
+        file_df = reader.get_data()
         self.log.debug(f"Read {file_df.shape[0]} rows and {file_df.shape[1]} columns.")
 
-        return file_df
+        return file_df, reader.get_read_stats()
 
     @staticmethod
-    def _to_numeric(df) -> pd.DataFrame:
+    def _to_numeric(df) -> tuple[pd.DataFrame, dict]:
         """Make sure all data are numeric (float64), values that are not numbers become NaN
 
         Columns that can be converted directly are converted with astype(float). Columns
         with text (e.g. a few garbled values) are converted with one vectorized
         pd.to_numeric per column; before, pd.to_numeric was called once per cell, which
         was about 30x slower (issue #42).
+
+        Returns the data and, per column, the number of values that were not numbers and
+        became NaN (issue #22). Only columns with text can have such values. The original
+        date/time columns (removed later, see remove_orig_timestamp_cols) are not counted.
         """
+        not_numeric = {}
         for col in df.columns:
             try:
                 df[col] = df[col].astype(float)
             except (ValueError, TypeError):
+                before = int(np.count_nonzero(df[col].notna().to_numpy()))
                 df[col] = pd.to_numeric(df[col], errors='coerce').astype(float)
-        return df
+                lost = before - int(np.count_nonzero(df[col].notna().to_numpy()))
+                if lost and col not in ORIG_TIMESTAMP_COLS:
+                    not_numeric[col] = not_numeric.get(col, 0) + lost
+        return df, not_numeric
 
     @staticmethod
     def _check_special_format_alternating_missed_ids(file_df, goodrows_ids) -> str:
