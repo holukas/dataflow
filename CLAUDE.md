@@ -180,10 +180,17 @@ whole job). Stages:
   Folder checks happen in `_read_configs`/`_setdirs` *before* the output folder is created, because
   `os.walk` silently yields nothing for a missing folder. Each file runs in `_process_file` inside a
   try/except in `_varscanner`: a failing file is logged, listed in `4-0_*_failed_files.csv` and the
-  run continues. Database writes are tracked by the write-api callbacks (`_on_write_success/
-  _error/_retry`, background thread, guarded by `self._write_lock`) and compared per file with the
-  points sent (`_check_file_writes`); a write error other than HTTP 400/413/422 sets
+  run continues. There is **one batching `write_api` per run** (`_open_write_api`, closed in the
+  `finally` of `_varscanner`), so reading the next file overlaps with uploading. Database writes
+  are tracked by the write-api callbacks (`_on_write_success/_error/_retry`, background thread,
+  guarded by `self._write_lock`); after closing, the points written are compared with the points
+  sent for the whole run (`_check_run_writes`; `flush()` is a no-op in influxdb-client, so a
+  per-file check is not possible). A write error other than HTTP 400/413/422 sets
   `writes['stop_uploads']` and the remaining files are not processed.
+- **Per-variable loop performance**: collect report rows in lists (`_varscanner_rows`,
+  `_filedata_details_rows`) and build the DataFrames once in `_store_info_csv`; never grow a
+  DataFrame with `pd.concat` per row. Keep `multiply(gain)`/`add(offset)` even for 1/0: they make
+  the uploaded field float64, and a different field type in InfluxDB would conflict.
 
 - **PageBuilder** (`dataflow/pagebuilder/`): Jinja2-based HTML report generation (filescanner/
   varscanner tables). Currently **not wired into the run** — the call sites in `main.py` are commented

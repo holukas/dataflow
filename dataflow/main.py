@@ -163,8 +163,13 @@ class DataFlow:
 
         self.filepath_filescanner_filetypes_df = None  # Found files with defined filetypes
         self.filescanner_filetypes_df = pd.DataFrame()  # Collect info about found files
-        self.varscanner_df = pd.DataFrame()  # Collect info for each variable
-        self.filedata_details_df = pd.DataFrame()  # Collect info about data for each file
+        # Info for each variable and each file (reports 3-* and 2-0). Collected as lists of
+        # dicts and turned into tables once in _store_info_csv: growing a DataFrame with
+        # pd.concat per row gets slower with every row (issue #43).
+        self._varscanner_rows = []
+        self._filedata_details_rows = []
+        self.varscanner_df = pd.DataFrame()
+        self.filedata_details_df = pd.DataFrame()
         self.vars_empty_not_uploaded = []  # Variables that were found to contain no data
 
         # Counts for the run summary, filled by _varscanner
@@ -290,6 +295,7 @@ class DataFlow:
         lib_propagate = lib_logger.propagate
         lib_logger.propagate = False
 
+        write_api = self._open_write_api()
         try:
             n_files = len(self.filescanner_filetypes_df)
             for file_num, (file_ix, file_info) in enumerate(self.filescanner_filetypes_df.iterrows(), start=1):
@@ -305,7 +311,7 @@ class DataFlow:
 
                 self.log.info(f"{tag} {file_info['filename']}")
                 try:
-                    self._process_file(file_info=file_info, tag=tag)
+                    self._process_file(file_info=file_info, tag=tag, write_api=write_api)
                 except Exception as e:
                     # One bad file must not stop the run: log it, remember it, continue
                     self.stats['files_failed'] += 1
@@ -316,6 +322,14 @@ class DataFlow:
                         self.log.debug(f"{tag} Variables of this file that were written before the "
                                        f"error stay in the database.")
         finally:
+            # Write the remaining batches. close() waits at most 'max_close_wait' (5 min)
+            # for batches that are still retrying, then drops them without a callback.
+            if self.ingest and self.writes['points_sent']:
+                self.log.debug("Waiting for the remaining database writes ...")
+            write_api.close()
+            self.client.close()
+            if self.ingest:
+                self._check_run_writes()
             for h in lib_handlers:
                 lib_logger.removeHandler(h)
             lib_logger.propagate = lib_propagate
@@ -323,7 +337,7 @@ class DataFlow:
             # the loop was interrupted
             self._store_info_csv()
 
-    def _process_file(self, file_info: pd.Series, tag: str) -> None:
+    def _process_file(self, file_info: pd.Series, tag: str, write_api) -> None:
         """Read, format and upload one file"""
         config_filetype = file_info['config_filetype']
         filetypeconf = self.conf_filetypes[config_filetype]
@@ -353,7 +367,9 @@ class DataFlow:
         no_date = file_df.index.isnull()
         if no_date.sum() > 0:
             self.log.debug(f"{tag} Removed {no_date.sum()} of {len(file_df)} rows without valid timestamp.")
-        file_df = file_df.loc[file_df.index[~no_date]]
+        # Boolean mask, not a list of labels: with labels, a timestamp that occurs k times
+        # would be selected k*k times (issue #38)
+        file_df = file_df[~no_date]
 
         # Skip empty dataframes
         # It is possible that a file contains data that result in an empty dataframe,
@@ -377,42 +393,40 @@ class DataFlow:
         # Special formats can return two dataframes stored in a list, make consistent
         file_df = [file_df] if not isinstance(file_df, list) else file_df
 
-        # The WriteApi in batching mode (default mode) is suppose to run as a singleton.
-        # To flush all your data you should wrap the execution using with
-        # client.write_api(...) as write_api: statement or call write_api.close()
-        # at the end of your script.
-        # https://influxdb-client.readthedocs.io/en/stable/usage.html#write
-        # https://influxdb-client.readthedocs.io/en/stable/usage.html#batching
-        # The callbacks report written and failed batches (they run in a background thread).
-        with self._write_lock:
-            points_before = self.writes['points_sent'], self.writes['points_ok'], self.writes['points_failed']
-        with self.client.write_api(
-                write_options=WriteOptions(batch_size=5_000,  # the number of data point to collect in a batch
-                                           flush_interval=1_000,
-                                           # the number of milliseconds before the batch is written
-                                           jitter_interval=0,
-                                           # the number of milliseconds to increase the batch flush interval by a random amount
-                                           retry_interval=5_000,
-                                           max_retries=5,
-                                           max_retry_delay=30_000,
-                                           exponential_base=2),
-                success_callback=self._on_write_success,
-                error_callback=self._on_write_error,
-                retry_callback=self._on_write_retry) as write_api:
-
-            filestats = self._loop_file_dataframes(
-                filename=file_info['filename'],
-                file_df=file_df,
-                filetypeconf=filetypeconf,
-                config_filetype=config_filetype,
-                db_bucket=file_info['db_bucket'],
-                missed_ids=missed_ids,
-                write_api=write_api,
-                ftag=tag)
-
-        if self.ingest:
-            filestats['points_failed'] = self._check_file_writes(tag=tag, points_before=points_before)
+        filestats = self._loop_file_dataframes(
+            filename=file_info['filename'],
+            file_df=file_df,
+            filetypeconf=filetypeconf,
+            config_filetype=config_filetype,
+            db_bucket=file_info['db_bucket'],
+            missed_ids=missed_ids,
+            write_api=write_api,
+            ftag=tag)
         self._log_file_result(tag=tag, config_filetype=config_filetype, filestats=filestats)
+
+    def _open_write_api(self):
+        """One batching write api for the whole run (issue #40)
+
+        The WriteApi in batching mode is meant to run as a singleton and must be closed at
+        the end, which writes the remaining batches. Before, each file opened and closed
+        its own write api: closing waits for the queue (at least about one flush interval),
+        so reading the next file never overlapped with the upload of the previous one.
+        The callbacks report written and failed batches (they run in a background thread).
+        https://influxdb-client.readthedocs.io/en/stable/usage.html#batching
+        """
+        return self.client.write_api(
+            write_options=WriteOptions(batch_size=5_000,  # the number of data point to collect in a batch
+                                       flush_interval=1_000,
+                                       # the number of milliseconds before the batch is written
+                                       jitter_interval=0,
+                                       # the number of milliseconds to increase the batch flush interval by a random amount
+                                       retry_interval=5_000,
+                                       max_retries=5,
+                                       max_retry_delay=30_000,
+                                       exponential_base=2),
+            success_callback=self._on_write_success,
+            error_callback=self._on_write_error,
+            retry_callback=self._on_write_retry)
 
     @staticmethod
     def _count_points(data) -> int:
@@ -459,26 +473,24 @@ class DataFlow:
         bucket = conf[0] if conf else '?'
         self.log.error(f"Database write failed ({n} points, bucket {bucket}): {reason}")
 
-    def _check_file_writes(self, tag: str, points_before: tuple) -> int:
-        """After the write api of a file was closed: were all points of the file written?
+    def _check_run_writes(self) -> None:
+        """After the write api was closed: were all points of the run written?
 
         When closing, the write api waits at most 'max_close_wait' (default 5 min) for
-        batches that are still retrying, then drops them without a callback.
+        batches that are still retrying, then drops them without a callback. Such points
+        are counted as failed. (The write api has no working flush(), so this can only be
+        checked for the whole run, not per file.)
         """
         with self._write_lock:
-            sent = self.writes['points_sent'] - points_before[0]
-            ok = self.writes['points_ok'] - points_before[1]
-            failed = self.writes['points_failed'] - points_before[2]
+            sent, ok, failed = self.writes['points_sent'], self.writes['points_ok'], self.writes['points_failed']
         unconfirmed = sent - ok - failed
-        self.log.debug(f"{tag} Database: {sent} points sent, {ok} written, {failed} failed"
+        self.log.debug(f"Database: {sent} points sent, {ok} written, {failed} failed"
                        + (f", {unconfirmed} not confirmed" if unconfirmed else ""))
         if unconfirmed > 0:
             with self._write_lock:
                 self.writes['points_failed'] += unconfirmed
-                self.writes['stop_uploads'] = True
-            self.log.error(f"{tag} {unconfirmed} of {sent} points were not confirmed by the database "
+            self.log.error(f"{unconfirmed} of {sent} points were not confirmed by the database "
                            f"(writing was given up when closing the connection).")
-        return failed + max(unconfirmed, 0)
 
     def _skip_file(self, tag: str, reason: str) -> None:
         """Log a skipped file (console warning) and count it for the run summary"""
@@ -509,14 +521,15 @@ class DataFlow:
             details.append(f"{s['not_greenlit']} not in config")
         if s['rawfunc']:
             details.append(f"{s['rawfunc']} from rawfunc")
-        if s.get('points_failed'):
-            details.append(f"{s['points_failed']} points FAILED to write")
         self.log.info(f"{' ' * len(tag)} {config_filetype} | {s['rows']} rows {period} | {freqs} | "
                       f"{', '.join(details)}")
         for detected, expected in s['freq_mismatch']:
             self.log.warning(f"{tag} time resolution: detected {detected}, filetype config says {expected}")
 
     def _store_info_csv(self) -> None:
+
+        self.filedata_details_df = pd.DataFrame(self._filedata_details_rows)
+        self.varscanner_df = pd.DataFrame(self._varscanner_rows)
 
         # Info CSV with info about data for each file found across all filetypes
         if not self.filedata_details_df.empty:
@@ -582,7 +595,7 @@ class DataFlow:
             # essential here: with the default 'how="any"' a single all-NaN column (e.g.,
             # from a dead sensor) would remove all rows and the complete file would be
             # skipped, although it contains data.
-            if df.dropna(how='all').empty:
+            if not df.notna().to_numpy().any():  # Same as df.dropna(how='all').empty, without a copy
                 self.log.debug(f"{ftag} Dataframe #{df_ix + 1} of {len(file_df)} contains no data, skipped.")
                 continue
 
@@ -615,10 +628,8 @@ class DataFlow:
                 'missed_ids': str(missed_ids)
             }
 
-            # Merge filedata details info
-            self.filedata_details_df = pd.concat([self.filedata_details_df,
-                                                  pd.DataFrame.from_dict([cur_filedata_details])],
-                                                 axis=0, ignore_index=True)
+            # Collect filedata details info (report 2-0)
+            self._filedata_details_rows.append(cur_filedata_details)
 
             # Counts for the logs
             filestats['rows'] += len(df.index)
@@ -711,25 +722,25 @@ class DataFlow:
                     # Add offset (offset = 0 if no offset is specified in filetype settings)
                     var_df[varcol] = var_df[varcol].add(newvar['offset'])
 
-                    # Ignore data after the datetime given for `ignore_after` in configs
+                    # Ignore data after the datetime given for `ignore_after`, and data in the
+                    # period given for `ignore_between`. Both are applied if both are set
+                    # (before, only `ignore_after` was applied then, issue #23).
                     if newvar['ignore_after'] or newvar['ignore_between']:
-                        firstdate = var_df.index[0]
-                        current_timezone = firstdate.tz
+                        current_timezone = var_df.index[0].tz
 
                         if newvar['ignore_after']:
                             lastalloweddate = pd.to_datetime(newvar['ignore_after'], format='%Y-%m-%d %H:%M:%S')
                             lastalloweddate = lastalloweddate.tz_localize(current_timezone)
-                            var_df = var_df.loc[firstdate:lastalloweddate].copy()
-                        elif newvar['ignore_between']:
+                            var_df = var_df.loc[var_df.index <= lastalloweddate]
+
+                        if newvar['ignore_between'] and not var_df.empty:
                             firstignoreddate = pd.to_datetime(newvar['ignore_between'][0], format='%Y-%m-%d %H:%M:%S')
                             lastignoreddate = pd.to_datetime(newvar['ignore_between'][1], format='%Y-%m-%d %H:%M:%S')
                             firstignoreddate = firstignoreddate.tz_localize(current_timezone)
                             lastignoreddate = lastignoreddate.tz_localize(current_timezone)
                             mask = (var_df.index >= firstignoreddate) & (var_df.index <= lastignoreddate)
-                            if mask.sum() == 0:
-                                pass
-                            else:
-                                var_df = var_df.loc[~mask].copy()
+                            if mask.any():
+                                var_df = var_df.loc[~mask]
 
                     # Remove units row (units stored as tag)
                     var_df.columns = var_df.columns.droplevel(1)
@@ -780,9 +791,8 @@ class DataFlow:
                     # Not listed in the log, see report 3-3_*_varscanner_vars_not_greenlit.csv
                     filestats['not_greenlit'] += 1
 
-                # todo Add var to found vars in overview of found variables
-                self.varscanner_df = pd.concat([self.varscanner_df, pd.DataFrame.from_dict([newvar])],
-                                               axis=0, ignore_index=True)
+                # Collect variable info (reports 3-*)
+                self._varscanner_rows.append(dict(newvar))
 
             if empty_vars:
                 self.log.debug(f"{ftag} {len(empty_vars)} variables without data, not uploaded: "
@@ -1049,9 +1059,8 @@ class DataFlow:
                 rawfunc, offset, ignore_between, parse_pos_indices)
 
     def _check_if_vardata_available(self, series: pd.Series) -> bool:
-        isavailable = True
-        if series.dropna().empty:
-            isavailable = False
+        isavailable = bool(series.notna().any())  # Same as 'not series.dropna().empty', without a copy
+        if not isavailable:
             self.vars_empty_not_uploaded.append(series.name)
         return isavailable
 
@@ -1136,11 +1145,7 @@ class DataFlow:
         # Remove duplicate entries (same timestamp)
         df = remove_index_duplicates(data=df, keep='last')
 
-        # Convert data to float or string
-        # Columns can be dtype string after this step, which can either be
-        # desired (ICOSSEQ locations), or unwanted (in case of bad data rows)
-        df = self._convert_to_float_or_string(df=df)
-
+        # Make all data numeric (float64), values that are not numbers become NaN
         df = self._to_numeric(df=df)
 
         # Remove bad data rows
@@ -1180,17 +1185,18 @@ class DataFlow:
 
     @staticmethod
     def _to_numeric(df) -> pd.DataFrame:
-        """Make sure all data are numeric"""
+        """Make sure all data are numeric (float64), values that are not numbers become NaN
 
+        Columns that can be converted directly are converted with astype(float). Columns
+        with text (e.g. a few garbled values) are converted with one vectorized
+        pd.to_numeric per column; before, pd.to_numeric was called once per cell, which
+        was about 30x slower (issue #42).
+        """
         for col in df.columns:
             try:
                 df[col] = df[col].astype(float)
-            except ValueError as e:
-                df[col] = df[col].apply(pd.to_numeric, errors='coerce')
-        # try:
-        #     df = df.astype(float)  # Crashes if not possible
-        # except ValueError as e:
-        #     df = df.apply(pd.to_numeric, errors='coerce')  # Does not crash
+            except (ValueError, TypeError):
+                df[col] = pd.to_numeric(df[col], errors='coerce').astype(float)
         return df
 
     @staticmethod
@@ -1216,22 +1222,6 @@ class DataFlow:
         missed_ids = [x for x in available_ids if x not in goodrows_ids_flat]
         missed_ids = 'all IDs defined' if len(missed_ids) == 0 else missed_ids
         return str(missed_ids)
-
-    def _convert_to_float_or_string(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Convert data to float or string
-
-        Convert each column to best possible data format, either
-        float64 or string. NaNs are not converted to string, they
-        are still recognized as missing after this step.
-        """
-        df = df.convert_dtypes(infer_objects=False, convert_boolean=False, convert_integer=False)
-
-        _found_dtypes = df.dtypes
-        _is_dtype_string = _found_dtypes == 'string'
-        _num_dtype_string = _is_dtype_string.sum()
-        _dtype_str_colnames = _found_dtypes[_is_dtype_string].index.to_list()
-        _dtype_other_colnames = _found_dtypes[~_is_dtype_string].index.to_list()
-        return df
 
     def _check_filesize_zero(self, filesize, filepath):
         """Skip files w/ filesize zero."""

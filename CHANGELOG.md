@@ -113,6 +113,35 @@ between two uploads of the same data creates a second series with the same times
   `filegroup`) stay tags: renaming a filetype or changing a gain or offset creates a new series by
   design (documented in CLAUDE.md).
 
+### Variable loop: `ignore_between` fix and speed-ups
+
+- `ignore_after` and `ignore_between` are now both applied when a variable has both settings.
+  Before, only `ignore_after` was applied and the data in the `ignore_between` period was uploaded.
+  ([#23](https://github.com/holukas/dataflow/issues/23))
+- One batching database `write_api` for the whole run instead of one per file, so reading the next
+  file overlaps with the upload of the previous one. Before, closing the `write_api` after each file
+  waited for its queue (at least about one flush interval of 1 s per file).
+  ([#40](https://github.com/holukas/dataflow/issues/40)) As a consequence, failed and unconfirmed
+  database writes are checked once for the whole run (summary line `database: ...`), no longer per
+  file: influxdb-client has no working `flush()`.
+- Rows without a valid timestamp are removed with a boolean mask. Before, selecting the remaining
+  rows by their labels returned k*k rows for a timestamp that occurs k times (removed again later as
+  duplicates, but memory and time grew quadratically).
+  ([#38](https://github.com/holukas/dataflow/issues/38))
+- Columns with text are converted to numbers with one vectorized `pd.to_numeric` per column instead
+  of one call per cell (about 30x faster), and the unused `convert_dtypes` step
+  (`_convert_to_float_or_string`) is removed. ([#42](https://github.com/holukas/dataflow/issues/42))
+- The tables for reports `2-0` and `3-*` are built once at the end instead of growing with
+  `pd.concat` for every variable. ([#43](https://github.com/holukas/dataflow/issues/43), the
+  FileScanner part is still open)
+- Emptiness checks without copying data (`notna().any()` instead of `dropna().empty`).
+  ([#45](https://github.com/holukas/dataflow/issues/45), partly; `multiply(gain)`/`add(offset)` are
+  kept for gain 1/offset 0 because they make every uploaded field float64)
+- Tested offline with a fake database client that records every write: on test files with duplicate
+  timestamps, an invalid timestamp, text in a numeric column, an empty column and three filetypes,
+  all 16 writes and the reports `2-0`, `3-0`, `3-1`, `3-3` are identical to before, except the data
+  removed by `ignore_between`. Not measured: the speed gain (no database available).
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -143,17 +172,12 @@ Medium:
   derived variables, silent skips, crashes for other sites
 - [#22](https://github.com/holukas/dataflow/issues/22) Rows are dropped during reading and cleaning
   without a count in the log
-- [#23](https://github.com/holukas/dataflow/issues/23) `ignore_after` and `ignore_between`: only one
-  is applied when both are set (*quick*)
 - [#24](https://github.com/holukas/dataflow/issues/24) Config keys are read without defaults
 - [#25](https://github.com/holukas/dataflow/issues/25) Unreadable folders are skipped without notice
   (*quick*)
-- Speed: [#38](https://github.com/holukas/dataflow/issues/38) `.loc` with duplicate timestamps
-  multiplies rows (*quick*), [#39](https://github.com/holukas/dataflow/issues/39) line-protocol
-  serialization, [#40](https://github.com/holukas/dataflow/issues/40) one `write_api` per run
-  (*quick*), [#41](https://github.com/holukas/dataflow/issues/41) C engine in `pd.read_csv`,
-  [#42](https://github.com/holukas/dataflow/issues/42) vectorized `_to_numeric` (*quick*),
-  [#43](https://github.com/holukas/dataflow/issues/43) tables that grow row by row (*quick*),
+- Speed: [#39](https://github.com/holukas/dataflow/issues/39) line-protocol serialization,
+  [#41](https://github.com/holukas/dataflow/issues/41) C engine in `pd.read_csv`,
+  [#43](https://github.com/holukas/dataflow/issues/43) (rest) FileScanner table filled cell by cell,
   [#44](https://github.com/holukas/dataflow/issues/44) FileScanner stat calls and walk
 
 Low:
@@ -176,7 +200,7 @@ Low:
   `dirs.yaml` (configs repo) (*quick*)
 - [#47](https://github.com/holukas/dataflow/issues/47) EddyPro L0 filetype uploads `TIMESTAMP_START`
   as a variable (configs repo) (*quick*)
-- Speed: [#45](https://github.com/holukas/dataflow/issues/45) small per-variable overheads (*quick*),
+- Speed: [#45](https://github.com/holukas/dataflow/issues/45) (rest) per-variable `copy()`, `dropna`,
   [#46](https://github.com/holukas/dataflow/issues/46) client timeout and batch settings (*quick*)
 
 ## v0.23.0 | 5 Nov 2026
