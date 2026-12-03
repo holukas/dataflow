@@ -171,6 +171,7 @@ class DataFlow:
         self.stats = dict(files_done=0, files_skipped=0, files_failed=0, files_not_processed=0,
                           uploaded=0, empty=0, not_greenlit=0, freq_mismatch=0)
         self.failed_files = []  # (filepath, error) for files that raised an error
+        self.unreadable = []  # (path, error) for folders and files the filescanner could not read
         self.units_missing = []  # One record per variable and file with units not in units.yaml
         self.units_missing_per_unit = pd.DataFrame()  # Report 3-4, filled in _store_info_csv
 
@@ -206,7 +207,8 @@ class DataFlow:
     def _get_exit_code(self, crashed: bool) -> int:
         if crashed:
             return EXIT_CANNOT_RUN
-        if self.stats['files_failed'] or self.stats['files_not_processed'] or self.writes['points_failed']:
+        if self.stats['files_failed'] or self.stats['files_not_processed'] or self.writes['points_failed'] \
+                or self.unreadable:
             return EXIT_PARTIAL
         return EXIT_OK
 
@@ -231,16 +233,31 @@ class DataFlow:
         filescanner.run()
         filescanner_df = filescanner.get_results()
 
+        # Folders and files that could not be read (exit code 2)
+        self.unreadable = filescanner.unreadable
+        if self.unreadable:
+            outfile = self.dir_out_run / f"1-4_{self.run_id}_filescanner_unreadable.csv"
+            pd.DataFrame(self.unreadable, columns=['path', 'error']).to_csv(outfile, index=False)
+
         # All found files
         outfile = self.dir_out_run / f"1-0_{self.run_id}_filescanner.csv"
         filescanner_df.to_csv(outfile, index=False)
 
-        # Files with found filetype
+        # Files with found filetype. Each file once, by full path: files with the same name
+        # in different folders are all processed (before, only the first one was).
         filepath_filescanner_filetypes_df = self.dir_out_run / f"1-1_{self.run_id}_filescanner_filetypes.csv"
         filescanner_filetypes_df = filescanner_df.loc[filescanner_df['config_filetype'] != '-not-defined-', :].copy()
         filescanner_filetypes_df = \
-            filescanner_filetypes_df[~filescanner_filetypes_df['filename'].duplicated(keep='first')]
+            filescanner_filetypes_df[~filescanner_filetypes_df['filepath'].astype(str).duplicated(keep='first')]
         filescanner_filetypes_df.to_csv(filepath_filescanner_filetypes_df, index=False)
+        _same_name = filescanner_filetypes_df['filename'].duplicated(keep=False)
+        if _same_name.any():
+            # E.g. a corrected and an older copy of a file: the data of the file processed
+            # last (sorted by path) is the one that stays in the database
+            self.log.warning(f"{_same_name.sum()} files have the same name as a file in another folder, "
+                             f"all are processed (see the log file)")
+            for filepath in filescanner_filetypes_df.loc[_same_name, 'filepath']:
+                self.log.debug(f"Same filename in more than one folder: {filepath}")
 
         # Summary: console shows counts per filetype, the log file lists every file
         n_all = len(filescanner_df)
@@ -1618,6 +1635,10 @@ class DataFlow:
             _n = "1 file has" if st['freq_mismatch'] == 1 else f"{st['freq_mismatch']} files have"
             self.log.warning(f"{_n} a time resolution that differs from the filetype config "
                              f"(see 2-0_*.csv)")
+        if self.unreadable:
+            _n = "1 folder or file" if len(self.unreadable) == 1 else f"{len(self.unreadable)} folders or files"
+            self.log.error(f"{_n} could not be read, files in it were not scanned "
+                           f"(see 1-4_*_filescanner_unreadable.csv)")
         if self.failed_files:
             _n = "1 file" if len(self.failed_files) == 1 else f"{len(self.failed_files)} files"
             self.log.error(f"{_n} failed (see 4-0_*_failed_files.csv and the log file):")

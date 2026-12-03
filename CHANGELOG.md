@@ -113,6 +113,41 @@ between two uploads of the same data creates a second series with the same times
   `filegroup`) stay tags: renaming a filetype or changing a gain or offset creates a new series by
   design (documented in CLAUDE.md).
 
+### File scanning: same files found on Windows and on gl-calcs
+
+Some files were found on a Windows test run but not by the cron job on gl-calcs, or the other way
+round (in `dataflow.filescanner.filescanner`, `dataflow.main.DataFlow._filescanner`,
+`dataflow.filetypereader.funcs.get_conf_filetypes`).
+
+- **Filename patterns are case-sensitive on Windows too**
+  ([#19](https://github.com/holukas/dataflow/issues/19)): `fnmatch.fnmatch()` ignores case on
+  Windows only, so e.g. `X_2024.DAT` matched the pattern `X_*.dat` on Windows but not on gl-calcs.
+  `filetype_id`, `ignored_strings` and the `*.yaml` filetype configs now use
+  `fnmatch.fnmatchcase()` on both systems, as on gl-calcs before; nothing changes for production
+  runs. A file whose name differs from the pattern only by case is listed in report `1-2_*`
+  (without filetype). `ignored_extensions` are compared lowercase, so e.g. `.PNG` and `.LOG` are
+  now also skipped.
+- **Files are scanned in sorted order** ([#20](https://github.com/holukas/dataflow/issues/20)):
+  the order of `os.walk()` depends on the file system (NTFS on Windows, CIFS/NFS on gl-calcs), and
+  it decided which files `-l FILELIMIT` kept and, for files with the same modification time (common
+  after copying many files), which files `-n NEWESTFILES` kept. Subfolders and files are now walked
+  in sorted order, and `-n` sorts files with the same modification time by name and path.
+- **gzip filetypes work again** ([#17](https://github.com/holukas/dataflow/issues/17)): `.gz` was an
+  ignored extension (since v0.20.0), so the about 20 filetypes with `filetype_gzip: true` (data
+  until 2018, e.g. `CH-DAV_CR1000_T1_35m_*.csv.gz`) could never match. `.gz` files are now scanned
+  if their name matches a `filetype_id` of the filegroup; other `.gz` files are still skipped.
+- **Files with the same name in different folders are all processed**
+  ([#18](https://github.com/holukas/dataflow/issues/18)): before, only the first one (in `os.walk`
+  order) was uploaded and the others were not in any report. Files are now deduplicated by full
+  path. A warning shows how many files share a name with a file in another folder, the log file
+  lists them. Their data is uploaded in order of the path, so for the same timestamps the file
+  processed last is the one that stays in the database.
+- **Unreadable folders are reported** ([#25](https://github.com/holukas/dataflow/issues/25)):
+  `os.walk()` skipped folders it could not list (e.g. no permission for the cron user) without a
+  message. Such folders, and files whose size and date cannot be read, are now shown as warnings,
+  listed in the new report `1-4_<run_id>_filescanner_unreadable.csv`, and the run ends with exit
+  code 2.
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -131,14 +166,6 @@ High:
 
 Medium:
 
-- [#17](https://github.com/holukas/dataflow/issues/17) `.gz` is an ignored extension, so the gzip
-  filetypes can never match (*quick*)
-- [#18](https://github.com/holukas/dataflow/issues/18) Files with the same name in different folders:
-  only the first is uploaded (*quick*)
-- [#19](https://github.com/holukas/dataflow/issues/19) `fnmatch` ignores case on Windows and respects
-  it on Linux (*quick*)
-- [#20](https://github.com/holukas/dataflow/issues/20) `os.walk` order differs between Windows and
-  Linux (*quick*)
 - [#21](https://github.com/holukas/dataflow/issues/21) Rawfunc problems: gain/offset re-applied to
   derived variables, silent skips, crashes for other sites
 - [#22](https://github.com/holukas/dataflow/issues/22) Rows are dropped during reading and cleaning
@@ -146,8 +173,6 @@ Medium:
 - [#23](https://github.com/holukas/dataflow/issues/23) `ignore_after` and `ignore_between`: only one
   is applied when both are set (*quick*)
 - [#24](https://github.com/holukas/dataflow/issues/24) Config keys are read without defaults
-- [#25](https://github.com/holukas/dataflow/issues/25) Unreadable folders are skipped without notice
-  (*quick*)
 - Speed: [#38](https://github.com/holukas/dataflow/issues/38) `.loc` with duplicate timestamps
   multiplies rows (*quick*), [#39](https://github.com/holukas/dataflow/issues/39) line-protocol
   serialization, [#40](https://github.com/holukas/dataflow/issues/40) one `write_api` per run
