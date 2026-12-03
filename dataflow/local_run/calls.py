@@ -29,6 +29,12 @@ def run_dataflow(**kwargs) -> int:
     return dataflow.exit_code
 
 
+def run_dataflow_process(**kwargs) -> None:
+    """Target for multiprocessing.Process: the exit code of run_dataflow becomes the
+    exit code of the process (Process.exitcode), an uncaught exception gives exitcode 1"""
+    sys.exit(run_dataflow(**kwargs))
+
+
 def dict_to_namespace(kwargs):
     kwargs = argparse.Namespace(**kwargs)  # Convert dict to Namespace
     kwargs = cli.validate_args(kwargs)

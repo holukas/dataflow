@@ -177,6 +177,50 @@ round (in `dataflow.filescanner.filescanner`, `dataflow.main.DataFlow._filescann
   listed in the new report `1-4_<run_id>_filescanner_unreadable.csv`, and the run ends with exit
   code 2.
 
+### Faster and more robust reading of data files
+
+Changes in `dataflow.filetypereader.filetypereader.FileTypeReader`. Tested offline: old and new
+reader on 874 file/filetype pairs (all sample files in `filetype_docs`, plus 22 broken copies of
+real files), and dry runs (`ingest=False`) of 3 filegroups with broken files.
+
+- **c engine first** ([#41](https://github.com/holukas/dataflow/issues/41)): `pd.read_csv` now
+  tries the c engine (with `low_memory=False`) before the python engine. Regular files are read
+  about 4× faster (a TOA5 file with 17,000 rows: 0.10 s instead of 0.38 s, with 1.4 million rows:
+  8 s instead of 38 s); all 874 file/filetype pairs took 65 s instead of 123 s, because the old
+  `-ALTERNATING-` logger files (rows of different lengths, so pandas skips lines) still use the
+  python engine. The data are the same as before (values, dtypes, index) for all regular files.
+  On broken files the two engines differ (lines glued together or broken quotes: the python
+  engine skips such lines, the c engine keeps them and can even return whole columns as NaN),
+  so the result of the c engine is only used if pandas gave no warning and no text value contains
+  a quote, the delimiter or a line break; otherwise the file is read with the python engine as
+  before.
+  Files with NUL bytes are read by the c engine (as intended by the old fallback for NUL bytes,
+  which no longer triggered since Python 3.11): a value right before NUL bytes is now kept, a
+  value after NUL bytes is NaN as before.
+- **Narrower retry for broken first rows** ([#12](https://github.com/holukas/dataflow/issues/12),
+  rest): the `ValueError` retry of the python engine keeps the configured `data_skiprows` and adds
+  rows 0 and 1 (it replaced them before), and is only used for files without header rows (the case
+  it was written for; with header rows it would skip the header). If the retry also fails, the
+  error says so. A file with the wrong encoding (`UnicodeDecodeError`) is no longer retried, the
+  error names the configured `data_encoding`.
+- **Invalid timestamps no longer fail the file** (#12, rest): `YEAR0+MONTH1+DAY2+HOUR3+MINUTE4`
+  turns invalid dates (e.g. MONTH=13, February 30) into NaT, these rows are dropped (HOUR=24 is
+  the next day 00:00, as before). `YEAR+DOY+TIME` no longer fails when a garbled line puts text
+  into these columns.
+- **Fix: NABEL files could not be read at all** with pandas 3 (`Cannot specify both 'axis' and
+  'index'/'columns'` in `_build_timestamp`, all `YEAR0+MONTH1+...` filetypes of CH-DAV
+  `13_meteo_nabel`). Found by the comparison on the sample files.
+- **Dropped rows are counted** ([#22](https://github.com/holukas/dataflow/issues/22), reading
+  part): lines that pandas skips (too many fields, broken quotes) and rows with a missing or an
+  invalid timestamp are counted and logged (log file: counts, line numbers and the first invalid
+  values; console: a warning from 5% or 100 rows). Before, skipped lines only went to stderr as
+  `ParserWarning`, invalid timestamps were not reported. The counts are available as
+  `FileTypeReader.get_read_stats()` (not yet in report `2-0_*`).
+- **`local_run.py` reports failed filegroups** ([#36](https://github.com/holukas/dataflow/issues/36)):
+  each process now ends with the exit code of `run_dataflow()` (new
+  `dataflow.local_run.calls.run_dataflow_process`), and `local_run.py` lists the filegroups with a
+  non-zero exit code and exits with the highest one.
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -186,9 +230,6 @@ fixed.
 
 High:
 
-- [#12](https://github.com/holukas/dataflow/issues/12) (rest) The `ValueError` retry in
-  `FileTypeReader._readfile` replaces the configured `data_skiprows`; `_build_timestamp` has no
-  `errors='coerce'` (such files now fail alone instead of stopping the run)
 - [#14](https://github.com/holukas/dataflow/issues/14) (rest) Units missing in `units.yaml`: decide
   after a scan run with the new units report whether such variables are skipped; then fix
   `units.yaml` and clean up the existing `-not-defined-` series in the database
@@ -197,11 +238,11 @@ Medium:
 
 - [#21](https://github.com/holukas/dataflow/issues/21) Rawfunc problems: gain/offset re-applied to
   derived variables, silent skips, crashes for other sites
-- [#22](https://github.com/holukas/dataflow/issues/22) Rows are dropped during reading and cleaning
-  without a count in the log
+- [#22](https://github.com/holukas/dataflow/issues/22) (rest) Rows are dropped during cleaning
+  without a count in the log (duplicate timestamps, values that are not numbers); add the read
+  counts (`get_read_stats()`) to report `2-0_*`
 - [#24](https://github.com/holukas/dataflow/issues/24) Config keys are read without defaults
 - Speed: [#39](https://github.com/holukas/dataflow/issues/39) line-protocol serialization,
-  [#41](https://github.com/holukas/dataflow/issues/41) C engine in `pd.read_csv`,
   [#43](https://github.com/holukas/dataflow/issues/43) (rest) FileScanner table filled cell by cell,
   [#44](https://github.com/holukas/dataflow/issues/44) FileScanner stat calls and walk
 
@@ -219,8 +260,6 @@ Low:
 - [#34](https://github.com/holukas/dataflow/issues/34) NAS snapshot or hidden folders may be walked
   on the Linux mount (check first)
 - [#35](https://github.com/holukas/dataflow/issues/35) File mtime uses the system's local time zone
-- [#36](https://github.com/holukas/dataflow/issues/36) `local_run.py` does not report crashed
-  filegroup processes (*quick*)
 - [#37](https://github.com/holukas/dataflow/issues/37) Check the production output folder in
   `dirs.yaml` (configs repo) (*quick*)
 - [#47](https://github.com/holukas/dataflow/issues/47) EddyPro L0 filetype uploads `TIMESTAMP_START`
