@@ -22,7 +22,7 @@ from pathlib import Path
 import pandas as pd
 
 from ..common import unitsreport
-from ..filetypereader.funcs import get_conf_filetypes, read_configfile
+from ..filetypereader.funcs import get_conf_filetypes, read_configfile, ConfigError
 
 
 def collect_scanned(runs_dir: Path) -> tuple[pd.DataFrame, int]:
@@ -55,7 +55,13 @@ def check_configs(dirconf: Path) -> pd.DataFrame:
     folders += [('all sites', 'processed', p) for p in sorted(root.glob('processed/*')) if p.is_dir()]
     rows = []
     for site, datatype, folder in folders:
-        for filetype, conf in get_conf_filetypes(folder=folder).items():
+        try:
+            conf_filetypes = get_conf_filetypes(folder=folder)
+        except ConfigError as e:
+            # dataflow would not run with these configs either; report and check the rest
+            print(f"WARNING: skipped, {e}")
+            continue
+        for filetype, conf in conf_filetypes.items():
             valid = f"{conf.get('filetype_valid_from')} .. {conf.get('filetype_valid_to')}"
             for key in ('data_vars', 'data_vars2'):
                 for raw_varname, settings in (conf.get(key) or {}).items():

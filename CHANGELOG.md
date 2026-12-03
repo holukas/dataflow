@@ -309,6 +309,34 @@ could leave a gap in the database that neither the log nor the reports showed
   columns that are not uploaded and rows removed by `data_remove_bad_rows` are not warned about.
 - The uploaded data does not change.
 
+### Filetype configs are checked when they are loaded
+
+Before, a missing key in a filetype config raised a `KeyError` in the middle of a run, at the
+first file of that type, and a misspelled optional key was not noticed at all. Two files with the
+same filetype name silently replaced each other
+([#24](https://github.com/holukas/dataflow/issues/24)).
+
+- All filetype configs of the filegroup are checked before any file is read. Problems stop the run
+  with exit code 1 and one message that lists all of them, e.g.:
+  ```
+  ERROR: dataflow ch-ls2 processed 20_ec_fluxes cannot run: 3 problems in the filetype configs in ...:
+    PROC-EDDYPRO-FLUXNET-CSV-L0-30MIN: unknown setting(s) data_skiprow (misspelled?) in PROC-EDDYPRO-FLUXNET-CSV-L0-30MIN.yaml
+    PROC-EDDYPRO-FLUXNET-CSV-L0-30MIN: missing setting(s) data_na_values in PROC-EDDYPRO-FLUXNET-CSV-L0-30MIN.yaml
+    PROC-EDDYPRO-FLUXNET-CSV-L0-30MIN: data_vars BOWEN: missing measurement
+  ```
+- Checked: required settings (e.g. `data_na_values`, `data_timestamp_column`, `data_raw_freq`),
+  unknown settings (misspelled), `field`/`units`/`measurement` of each variable and unknown
+  variable settings, `filetype_valid_from`/`_to` (date and time, in the right order),
+  `data_special_format`, `data_raw_freq` (a list only for `-ALTERNATING-`), the time zone offset,
+  one filetype per file and no filetype name twice.
+- Optional settings that switch something off (e.g. `filetype_gzip`, `data_skiprows`,
+  `data_special_format`, `data_remove_bad_rows`) get a default (off, `data_encoding: utf-8`) when
+  they are missing.
+- The whole filegroup stops, not only the filetype with the problem: otherwise its files could
+  match a more generic filetype and be uploaded under the wrong names (e.g. the CH-LS2 MGA4 files).
+- All 164 filetype configs of Dec 2026 pass the check and are loaded exactly as before.
+- `dataflow.local_run.units_report` skips folders with config problems and prints them.
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -326,7 +354,6 @@ Medium:
 
 - [#21](https://github.com/holukas/dataflow/issues/21) Rawfunc problems: gain/offset re-applied to
   derived variables, silent skips, crashes for other sites
-- [#24](https://github.com/holukas/dataflow/issues/24) Config keys are read without defaults
 - Speed: [#39](https://github.com/holukas/dataflow/issues/39) line-protocol serialization
 
 Low:

@@ -1,3 +1,4 @@
+import datetime as dt
 import fnmatch
 import os
 from pathlib import Path
@@ -21,6 +22,33 @@ def remove_orig_timestamp_cols(df) -> pd.DataFrame:
     return df
 
 
+class ConfigError(ValueError):
+    """Filetype configs that cannot be used (missing, unknown or wrong settings)"""
+
+
+# Settings of a filetype (issue #24). Checked when the configs are loaded, so a missing or
+# misspelled key stops the run with a clear message before any file is read, instead of a
+# KeyError in the middle of a run.
+# Required: no default would be safe (reading, timestamps, missing values, tags).
+FILETYPE_REQUIRED = ('filetype_id', 'filetype_dateparser', 'filetype_valid_from', 'filetype_valid_to',
+                     'filegroup', 'data_version', 'data_headerrows', 'data_timestamp_column',
+                     'data_timestamp_format', 'data_na_values', 'data_delimiter', 'data_raw_freq',
+                     'data_timestamp_timezone_offset_to_utc_hours')
+# Optional with a default: the value that switches the setting off. Used only when the key
+# is missing (all filetype configs of Dec 2026 set all of them).
+FILETYPE_DEFAULTS = {'can_be_used_by_filescanner': True, 'filetype_priority': 0, 'filetype_gzip': False,
+                     'data_skiprows': False, 'data_build_timestamp': False, 'data_encoding': 'utf-8',
+                     'data_special_format': False, 'data_vars_parse_pos_indices': False,
+                     'data_keep_good_rows': False, 'data_remove_bad_rows': False}
+# Optional without a default. 'data_vars' is required unless 'data_vars_from' is given.
+FILETYPE_OPTIONAL = ('data_vars', 'data_vars2', 'data_vars_from', 'data_vars_select',
+                     'data_vars_field_suffix', 'data_vars_order')
+VAR_REQUIRED = ('field', 'units', 'measurement')
+VAR_OPTIONAL = ('gain', 'offset', 'rawfunc', 'ignore_after', 'ignore_between', 'parse_pos_indices')
+SPECIAL_FORMATS = (False, '-ALTERNATING-', '-ICOSSEQ-')
+_MAX_PROBLEMS_SHOWN = 30
+
+
 def get_conf_filetypes(folder: Path, ext: str = 'yaml') -> dict:
     """Search config files with file extension *ext* in folder *dir*
 
@@ -28,21 +56,126 @@ def get_conf_filetypes(folder: Path, ext: str = 'yaml') -> dict:
     filetype to a file, so the order matters when more than one filetype matches
     the same file. Files are read in sorted order (the same on Windows and Linux),
     then filetypes are sorted by 'filetype_priority' (see _sort_by_priority).
+
+    The configs are checked (see FILETYPE_REQUIRED and the checks below); missing
+    optional keys get their default (FILETYPE_DEFAULTS). Raises ConfigError with all
+    problems found in the folder.
     """
     folder = str(folder)  # Required as string for os.walk
     conf_filetypes = {}
+    sources = {}  # Filetype -> config file, for the error messages
+    problems = []
     for root, dirs, files in os.walk(folder):
         dirs.sort()  # In-place, makes os.walk visit subfolders in sorted order
         for f in sorted(files):
             if fnmatch.fnmatchcase(f, f'*.{ext}'):  # Case-sensitive, also on Windows (like on gl-calcs)
                 _filepath = Path(root) / f
                 _dict = read_configfile(config_file=_filepath)
-                _key = list(_dict.keys())[0]
-                _vals = _dict[_key]
+                # One filetype per file. Before, only the first top-level key was used and
+                # a second filetype with the same name replaced the first one silently.
+                if not isinstance(_dict, dict) or len(_dict) != 1 \
+                        or not isinstance(next(iter(_dict.values())), dict):
+                    problems.append(f"{_filepath}: must contain exactly one filetype "
+                                    f"(one top-level name with its settings)")
+                    continue
+                _key, _vals = next(iter(_dict.items()))
+                _source = os.path.relpath(_filepath, folder)  # Short, the folder is in the message
+                if _key in conf_filetypes:
+                    problems.append(f"{_key}: defined twice, in {sources[_key]} and {_source}")
+                    continue
                 conf_filetypes[_key] = _vals
-    conf_filetypes = _resolve_data_vars(conf_filetypes=conf_filetypes)
+                sources[_key] = _source
+    for filetype, filetypeconf in conf_filetypes.items():
+        problems += _check_filetype(filetype=filetype, conf=filetypeconf, source=sources[filetype])
+        # Variables before data_vars_from is resolved: the variables taken from another
+        # filetype are checked there, so all problems can be reported at once
+        problems += _check_data_vars(filetype=filetype, conf=filetypeconf)
+    _raise_if_problems(problems=problems, folder=folder)
+
+    conf_filetypes = {ft: {**FILETYPE_DEFAULTS, **conf} for ft, conf in conf_filetypes.items()}
+    try:
+        conf_filetypes = _resolve_data_vars(conf_filetypes=conf_filetypes)
+    except ValueError as e:
+        raise ConfigError(f"Problem in the filetype configs in {folder}:\n  {e}") from None
+
     conf_filetypes = _sort_by_priority(conf_filetypes=conf_filetypes)
     return conf_filetypes
+
+
+def _raise_if_problems(problems: list, folder: str) -> None:
+    if not problems:
+        return
+    shown = problems[:_MAX_PROBLEMS_SHOWN]
+    more = f"\n  ... and {len(problems) - len(shown)} more" if len(problems) > len(shown) else ""
+    raise ConfigError(f"{len(problems)} problem{'s' if len(problems) != 1 else ''} in the filetype "
+                      f"configs in {folder}:\n  " + "\n  ".join(shown) + more)
+
+
+def _check_filetype(filetype: str, conf: dict, source) -> list:
+    """Problems with the settings of one filetype (before defaults are added)"""
+    problems = []
+    known = set(FILETYPE_REQUIRED) | set(FILETYPE_DEFAULTS) | set(FILETYPE_OPTIONAL)
+    unknown = [k for k in conf if k not in known]
+    if unknown:
+        problems.append(f"{filetype}: unknown setting(s) {', '.join(map(str, unknown))} "
+                        f"(misspelled?) in {source}")
+    missing = [k for k in FILETYPE_REQUIRED if k not in conf]
+    if 'data_vars' not in conf and not conf.get('data_vars_from'):
+        missing.append('data_vars (or data_vars_from)')
+    if missing:
+        problems.append(f"{filetype}: missing setting(s) {', '.join(missing)} in {source}")
+
+    # Values that would fail in the middle of a run
+    valid = [conf.get(k) for k in ('filetype_valid_from', 'filetype_valid_to')]
+    for key, value in zip(('filetype_valid_from', 'filetype_valid_to'), valid):
+        if key in conf and not isinstance(value, dt.datetime):
+            problems.append(f"{filetype}: {key} must be a date and time like 2024-01-01 00:00:00, "
+                            f"not {value!r}")
+    if all(isinstance(v, dt.datetime) for v in valid) and valid[0] > valid[1]:
+        problems.append(f"{filetype}: filetype_valid_from is after filetype_valid_to")
+    special_format = conf.get('data_special_format', False)
+    if special_format not in SPECIAL_FORMATS:
+        problems.append(f"{filetype}: data_special_format must be false, '-ALTERNATING-' or "
+                        f"'-ICOSSEQ-', not {special_format!r}")
+    freq = conf.get('data_raw_freq')
+    if isinstance(freq, list):
+        if special_format != '-ALTERNATING-' or len(freq) != 2:
+            problems.append(f"{filetype}: data_raw_freq can only be a list of two time resolutions "
+                            f"for data_special_format '-ALTERNATING-'")
+    elif 'data_raw_freq' in conf and not isinstance(freq, str):
+        problems.append(f"{filetype}: data_raw_freq must be a time resolution like 30min, not {freq!r}")
+    offset = conf.get('data_timestamp_timezone_offset_to_utc_hours')
+    if 'data_timestamp_timezone_offset_to_utc_hours' in conf \
+            and (isinstance(offset, bool) or not isinstance(offset, (int, float))):
+        problems.append(f"{filetype}: data_timestamp_timezone_offset_to_utc_hours must be a number "
+                        f"of hours like 1, not {offset!r}")
+    if special_format == '-ALTERNATING-' and not conf.get('data_keep_good_rows'):
+        problems.append(f"{filetype}: data_special_format '-ALTERNATING-' needs data_keep_good_rows")
+    for key in ('data_vars', 'data_vars2'):
+        if key in conf and not isinstance(conf[key], dict):
+            problems.append(f"{filetype}: {key} must be a list of variables (name: settings)")
+    return problems
+
+
+def _check_data_vars(filetype: str, conf: dict) -> list:
+    """Problems with the variables of one filetype
+
+    Entries that are not a dict (e.g. a note for the timestamp column of the NABEL files)
+    are left as they are: they are only names of columns that are not uploaded.
+    """
+    problems = []
+    for key in ('data_vars', 'data_vars2'):
+        for rawvar, settings in (conf.get(key) or {}).items():
+            if not isinstance(settings, dict):
+                continue
+            missing = [k for k in VAR_REQUIRED if k not in settings]
+            unknown = [k for k in settings if k not in VAR_REQUIRED and k not in VAR_OPTIONAL]
+            if missing:
+                problems.append(f"{filetype}: {key} {rawvar}: missing {', '.join(missing)}")
+            if unknown:
+                problems.append(f"{filetype}: {key} {rawvar}: unknown setting(s) "
+                                f"{', '.join(map(str, unknown))} (misspelled?)")
+    return problems
 
 
 def _sort_by_priority(conf_filetypes: dict) -> dict:

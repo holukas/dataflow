@@ -106,7 +106,13 @@ kind of file:
   three EddyPro L0 runs (`IRGA75` → generic filetype; `MGA4-COS` → `_MGA4` suffix; `MGA4-N2O`).
 
 See `_detect_filetype` in `filescanner.py` and the `FileTypeReader` constructor for the full set of
-keys consumed.
+keys consumed. The allowed keys are listed in `filetypereader/funcs.py` (`FILETYPE_REQUIRED`,
+`FILETYPE_DEFAULTS`, `FILETYPE_OPTIONAL`, `VAR_REQUIRED`, `VAR_OPTIONAL`): `get_conf_filetypes`
+checks every filetype of the folder when loading (missing, unknown/misspelled keys, wrong
+values, the same filetype name twice) and raises `ConfigError` with all problems, which stops the
+run with exit code 1 before any file is read. **A new config key must be added to these lists.**
+Missing optional keys get the value from `FILETYPE_DEFAULTS`. Note: `can_be_used_by_filescanner`
+is not read by the code; a filetype is ignored when its name ends in `-IGNORE`.
 
 ## Architecture / data flow
 
@@ -211,8 +217,8 @@ whole job). Stages:
   `_loop_file_dataframes` (returns `filestats`) and `self.stats`. Do not use `print()`.
 
 - **Errors and exit codes** (`dataflow/main.py`): the CLI exits with `EXIT_OK` (0), `EXIT_CANNOT_RUN`
-  (1: `RunError` before the run starts, e.g. missing config/source folder or a Windows path from
-  `dirs.yaml` on Linux, or a crash) or `EXIT_PARTIAL` (2: files failed, database writes failed, or
+  (1: `RunError` before the run starts, e.g. missing config/source folder, problems in the filetype
+  configs (`ConfigError`) or a Windows path from `dirs.yaml` on Linux, or a crash) or `EXIT_PARTIAL` (2: files failed, database writes failed, or
   folders/files in the source folder could not be read).
   Folder checks happen in `_read_configs`/`_setdirs` *before* the output folder is created, because
   `os.walk` silently yields nothing for a missing folder. Each file runs in `_process_file` inside a

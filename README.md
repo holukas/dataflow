@@ -261,7 +261,7 @@ The `dataflow` CLI ends with an exit code that cron and scripts can check:
 | Code | Meaning |
 |---|---|
 | `0` | All files were processed (skipped files, e.g. 0 bytes, are not errors) |
-| `1` | The run could not start (missing config or source folder, site not in `dirs.yaml`, Windows path on Linux) or crashed |
+| `1` | The run could not start (missing config or source folder, problems in the filetype configs, site not in `dirs.yaml`, Windows path on Linux) or crashed |
 | `2` | The run finished, but files failed (report `4-0_*_failed_files.csv`) or database writes failed |
 
 ## Checking units before uploading (scan run)

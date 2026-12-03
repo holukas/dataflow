@@ -35,7 +35,7 @@ try:
     from .filetypereader.filetypereader import FileTypeReader
     from .filetypereader.funcs import get_conf_filetypes, read_configfile, remove_unnamed_cols, \
         rename_unnamed_units, add_units_row, remove_index_duplicates, sort_timestamp, sanitize_data, \
-        remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols, ORIG_TIMESTAMP_COLS
+        remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols, ORIG_TIMESTAMP_COLS, ConfigError
     from .common import logger, cli, unitsreport
     from .common.times import make_run_id, DetectFrequency, add_timezone_to_timestamp
     from .rawfuncs import ch_cha, ch_fru, common
@@ -47,7 +47,7 @@ except ImportError:
     from filetypereader.filetypereader import FileTypeReader
     from dataflow.filetypereader.funcs import get_conf_filetypes, read_configfile, remove_unnamed_cols, \
         rename_unnamed_units, add_units_row, remove_index_duplicates, sort_timestamp, sanitize_data, \
-        remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols, ORIG_TIMESTAMP_COLS
+        remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols, ORIG_TIMESTAMP_COLS, ConfigError
     from common import logger, cli, unitsreport
     from common.times import make_run_id, DetectFrequency, add_timezone_to_timestamp
     from rawfuncs import ch_cha, ch_fru, common
@@ -1545,7 +1545,13 @@ class DataFlow:
         if not _dir_filegroups.is_dir():
             raise RunError(f"Folder with filetype configs not found: {_dir_filegroups} "
                            f"(check site, datatype and filegroup, folder names are case-sensitive on Linux)")
-        conf_filetypes = get_conf_filetypes(folder=_dir_filegroups)
+        # Problems in the filetype configs (missing or unknown keys, issue #24) stop the run
+        # before any file is read. Skipping only the broken filetype is not safe: its files
+        # could then match a more generic filetype and be uploaded with the wrong names.
+        try:
+            conf_filetypes = get_conf_filetypes(folder=_dir_filegroups)
+        except ConfigError as e:
+            raise RunError(str(e)) from None
         if not conf_filetypes:
             raise RunError(f"No filetype configs (*.yaml) in {_dir_filegroups}")
         conf_unitmapper = read_configfile(config_file=_path_file_unitmapper)
