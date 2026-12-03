@@ -5,6 +5,7 @@
 # https://docs.influxdata.com/influxdb/cloud/tools/client-libraries/python/#query-data-from-influxdb-with-python
 import datetime as dt
 import fnmatch
+import importlib.metadata
 import logging
 import os
 import re
@@ -154,7 +155,7 @@ class DataFlow:
         (self.log,
          self.logfile_name) = logger.setup_logger(run_id=f"{self.run_id}", dir_out_run=self.dir_out_run,
                                                   name=self.run_id)
-        self.version = get_version(__name__, Path(__file__).parent.parent)  # Single source of truth for version
+        self.version = self._get_version()
         self._log_start()
 
         # Inititate variable for connection to database, only filled if varscanner is executed
@@ -1498,6 +1499,27 @@ class DataFlow:
                 dir_source = dir_source / _month
         return dir_source
 
+    @staticmethod
+    def _get_version() -> str:
+        """Version of dataflow
+
+        Installed package (pipx on gl-calcs): from the package metadata, there is no
+        pyproject.toml next to the installed code. Run from source: from pyproject.toml,
+        the single source of truth for the version.
+        """
+        try:
+            return importlib.metadata.version('dataflow')
+        except importlib.metadata.PackageNotFoundError:
+            return get_version(__name__, Path(__file__).parent.parent) or 'unknown'
+
+    @staticmethod
+    def _get_library_versions() -> str:
+        """Python and library versions, the server must use the versions tested with uv.lock"""
+        import numpy
+        import influxdb_client
+        return (f"Python {sys.version.split()[0]}, pandas {pd.__version__}, numpy {numpy.__version__}, "
+                f"influxdb-client {influxdb_client.VERSION}")
+
     def _log_start(self):
         """Run header: short on the console, all settings in the log file"""
         _period = "all years" if not self.year else             (f"{self.year}" if not self.month else f"{self.year}-{str(self.month).zfill(2)}")
@@ -1514,6 +1536,8 @@ class DataFlow:
 
         # Log file only
         self.log.debug(f"run id: {self.run_id}")
+        self.log.debug(f"versions: dataflow {self.version}, {self._get_library_versions()}, "
+                       f"{sys.platform}")
         self.log.debug(f"args: site={self.site} datatype={self.datatype} access={self.access} "
                        f"filegroup={self.filegroup} dirconf={self.dirconf} year={self.year} month={self.month} "
                        f"filelimit={self.filelimit} newestfiles={self.newestfiles} nrows={self.nrows} "

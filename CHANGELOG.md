@@ -65,6 +65,22 @@ always 0 (in `dataflow.main`, `dataflow.common.logger`, `dataflow.local_run.call
   stderr are line-buffered and UTF-8 with `backslashreplace`, so lines appear in the right order in
   cron log files and non-ASCII characters cannot cause encoding errors.
 
+### Same library versions on the server as in development
+
+- The server now installs the library versions from `uv.lock` (e.g. pandas 3.0.3, numpy 2.4.6,
+  influxdb-client 1.50.0): `uv export ... -o dist/constraints.txt` next to `uv build`, and
+  `pipx install ... --pip-args="-c constraints.txt"` on gl-calcs. Before, pipx installed the newest
+  versions at install time, which could differ from the tested ones (e.g. pandas 2 vs. 3). README
+  install steps updated, including the global install in `/opt/pipx` used on gl-calcs.
+  ([#16](https://github.com/holukas/dataflow/issues/16))
+- The run log file lists the versions used: dataflow, Python, pandas, numpy, influxdb-client
+  (line `versions: ...`).
+- The version of dataflow is now read from the package metadata. In the installed package
+  (pipx) the version was empty, because there is no `pyproject.toml` next to the installed code.
+  ([#28](https://github.com/holukas/dataflow/issues/28))
+- Removed the unused dependencies `flask` and `wcmatch`. `jinja2` (before installed via flask) is
+  now listed directly, it is only used by `dataflow.pagebuilder`.
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -79,8 +95,6 @@ High:
   `errors='coerce'` (such files now fail alone instead of stopping the run)
 - [#14](https://github.com/holukas/dataflow/issues/14) Unstable tag values (`freq`, `units`) create
   duplicate series instead of overwriting
-- [#16](https://github.com/holukas/dataflow/issues/16) Production (pipx) does not install the
-  library versions tested with `uv.lock` (*quick*)
 
 Medium:
 
@@ -113,8 +127,6 @@ Low:
 
 - [#27](https://github.com/holukas/dataflow/issues/27) -ICOSSEQ-: rows of a location can be lost when
   two locations share a timestamp
-- [#28](https://github.com/holukas/dataflow/issues/28) Installed CLI logs an empty script version
-  (*quick*)
 - [#29](https://github.com/holukas/dataflow/issues/29) Small logic fixes, checklist (*quick*)
 - [#30](https://github.com/holukas/dataflow/issues/30) Fragile filedate parsing; headerless files
   with `data_vars_from`

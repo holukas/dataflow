@@ -101,53 +101,72 @@ Use that exact path as `<py312>` in step 3. For example, if `which python3.12` r
 `/usr/bin/python3.12`, the install command becomes:
 
 ```bash
-pipx install --python /usr/bin/python3.12 /path/to/dataflow-0.22.0.tar.gz
+... pipx install --force --python /usr/bin/python3.12 ...
 ```
 
 > [!TIP]
 > If `which python3.12` prints nothing, the interpreter is not on your `PATH` — re-check step 1, or
 > use the absolute path that `dnf`/`uv` installed it to.
 
-### 2. Build the distribution
+### 2. Build the distribution and the constraints file
 
-On the dev machine, build the source archive and wheel:
+On the dev machine, build the source archive and export the exact library versions from `uv.lock`:
 
 ```bash
-uv build                     # writes dataflow-0.22.0.tar.gz (+ .whl) into ./dist
+uv build                     # writes dataflow-<version>.tar.gz (+ .whl) into ./dist
+uv export --frozen --no-hashes --no-emit-project --no-dev --format requirements-txt -o dist/constraints.txt
 ```
 
-Copy the resulting `dist/dataflow-0.22.0.tar.gz` to `gl-calcs`.
+Copy both `dist/dataflow-<version>.tar.gz` and `dist/constraints.txt` to `gl-calcs`, e.g. to
+`/home/holukas/source_code/dataflow/`.
+
+> [!IMPORTANT]
+> Always install with the constraints file. `pyproject.toml` only sets lower bounds
+> (e.g. `pandas>=2.1.0`), so without the constraints pip installs the newest versions at install
+> time, which can differ from the versions tested locally with `uv.lock` (e.g. pandas 2 vs. 3).
+> The run log file lists the versions that were used (line `versions: ...`).
 
 ### 3. Install with pipx (pinned to Python 3.12)
 
+On gl-calcs, `dataflow` is installed **globally**: environments in `/opt/pipx`, the `dataflow`
+command in `/opt/pipx_bin` (on the `PATH` of the users and of `/etc/crontab`). `pipx` itself is in
+`/usr/local/bin`, which is not on the `PATH` of `sudo`, so call it with its full path. Use
+`--force` to replace an existing install:
+
 ```bash
-pipx install --python <py312> /path/to/dataflow-0.22.0.tar.gz
+sudo PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/opt/pipx_bin /usr/local/bin/pipx install --force \
+    --python <py312> \
+    --pip-args="-c /home/holukas/source_code/dataflow/constraints.txt" \
+    /home/holukas/source_code/dataflow/dataflow-<version>.tar.gz
 ```
 
-This creates an isolated environment for `dataflow` and puts the `dataflow` command on the `PATH`
-(usually `~/.local/bin`; run `pipx ensurepath` once if it is not on the `PATH` yet). Verify with:
+- Without `--python <py312>`, pipx uses its own Python (3.9) and fails with "requires a different
+  Python".
+- Without `PIPX_HOME`/`PIPX_BIN_DIR`, pipx installs a separate copy for the current user only, and the
+  cronjobs keep using the old version.
+- The warning "'/opt/pipx_bin' is not on your PATH" refers to root's PATH under `sudo` and can be
+  ignored.
+
+Verify the install and the library versions:
 
 ```bash
 dataflow -h
+sudo PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/opt/pipx_bin /usr/local/bin/pipx runpip dataflow list
 ```
 
-Alternatively, install a specific tagged version directly from GitHub (still pinning 3.12):
+The versions of `pandas`, `numpy` and `influxdb-client` must match `constraints.txt`.
+
+### 4. Uninstall
 
 ```bash
-pipx install --python <py312> https://github.com/holukas/dataflow/archive/refs/tags/v0.22.0.tar.gz
-```
-
-### 4. Upgrade / reinstall / uninstall
-
-```bash
-pipx install --force --python <py312> /path/to/dataflow-0.22.0.tar.gz   # replace with a new build
-pipx uninstall dataflow
+sudo PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/opt/pipx_bin /usr/local/bin/pipx uninstall dataflow
 ```
 
 > [!TIP]
 > Since the project already uses `uv`, you can skip `pipx` entirely and manage the tool with
-> `uv tool install --python 3.12 /path/to/dataflow-0.22.0.tar.gz` (and `uv tool upgrade` /
-> `uv tool uninstall`). This installs the same isolated `dataflow` command without needing `pipx`.
+> `uv tool install --python 3.12 --constraints constraints.txt /path/to/dataflow-<version>.tar.gz`
+> (and `uv tool uninstall`). This installs the same isolated `dataflow` command without needing
+> `pipx`.
 
 ## Starting the script using the CLI
 

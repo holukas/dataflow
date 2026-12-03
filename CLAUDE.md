@@ -23,6 +23,9 @@ uv sync                   # create .venv and install all (locked) deps
 uv run dataflow -h        # run the console script inside the managed env
 uv run python ./dataflow/main.py ...   # or run from source directly
 uv build                  # build sdist + wheel into ./dist for pipx deploy
+uv export --frozen --no-hashes --no-emit-project --no-dev --format requirements-txt -o dist/constraints.txt
+                          # pinned versions from uv.lock; the server installs with
+                          # pipx --pip-args="-c constraints.txt" (see README), else it gets newer libs
 uv lock                   # re-resolve uv.lock after editing pyproject dependencies
 ```
 
