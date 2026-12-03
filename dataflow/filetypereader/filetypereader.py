@@ -98,6 +98,11 @@ class FileTypeReader:
     def get_data(self):
         return self.data_df
 
+    def _log(self, level: str, msg: str) -> None:
+        """Log if a logger was given (the reader can also be used without logger)"""
+        if self.logger:
+            getattr(self.logger, level)(msg)
+
     def _readfile(self):
         """Read data file, timestamp is created later."""
         args = dict(filepath_or_buffer=self.filepath,
@@ -134,6 +139,7 @@ class FileTypeReader:
             # here but then cannot be read due because the uncompressed file size
             # is zero. Example: file CH-CHA_iDL_BOX1_1min_20160319-0345.csv.gz
             # has file size 59 Bytes, but is completely empty when unzipped.
+            self._log('debug', f"File {self.filepath} contains no data (EmptyDataError).")
             df = pd.DataFrame()
         except ValueError:
             # todo test logger2013010423.a59 (CH-DAV)
@@ -150,12 +156,15 @@ class FileTypeReader:
             # [0, 1] means that the empty row is skipped (0)
             # and then the erroneous row is skipped (1).
             args['skiprows'] = [0, 1]
+            self._log('warning', f"File {self.filepath}: could not be read as configured (ValueError), "
+                                 f"read again without its first two rows.")
             df = pd.read_csv(**args)
         except _csv.Error:
             # The _csv.Error occurs e.g. in case there are NUL bytes in
             # the data file. The python engine cannot handle these bytes,
             # but the c engine can.
             args['engine'] = 'c'
+            self._log('debug', f"File {self.filepath}: read again with the c engine (csv error, e.g. NUL bytes).")
             df = pd.read_csv(**args)
 
         return df

@@ -2,8 +2,30 @@ import logging
 import sys
 from pathlib import Path
 
+# Console: short lines, only what is needed to follow a run (INFO and above).
+# Log file: everything, including per-file and per-variable details (DEBUG and above).
+CONSOLE_LEVEL = logging.INFO
+LOGFILE_LEVEL = logging.DEBUG
 
-def setup_logger(run_id:str, dir_out_run:Path, name:str):
+
+class ConsoleFormatter(logging.Formatter):
+    """Console format: time and message, level name only for warnings and errors
+
+    Plain ASCII only, the console output is also appended to log files by cronjobs
+    on the server (no terminal there).
+    """
+
+    def __init__(self):
+        super().__init__(fmt='%(asctime)s %(message)s', datefmt='%H:%M:%S')
+
+    def format(self, record: logging.LogRecord) -> str:
+        if record.levelno >= logging.WARNING:
+            record = logging.makeLogRecord(record.__dict__)
+            record.msg = f"{record.levelname}: {record.msg}"
+        return super().format(record)
+
+
+def setup_logger(run_id: str, dir_out_run: Path, name: str):
     logfile_name = f"0-0_{run_id}.log"
     logfile_path = dir_out_run / logfile_name
     logger = create_logger(logfile_path=logfile_path, name=name)
@@ -12,16 +34,19 @@ def setup_logger(run_id:str, dir_out_run:Path, name:str):
 
 def create_logger(name: str, logfile_path: Path = None):
     """
-    Create name logger and log outputs to file
+    Create named logger that writes to the console and to a log file
 
     A new logger is only created if name does not exist.
+
+    The console shows INFO and above in a short format, the log file contains
+    DEBUG and above with full timestamps and level names.
 
     Parameters
     ----------
     logfile_path: Path
         Path to the log file to which the log output is saved.
     name:
-        Corresponds to the __name__ of the calling file.
+        Name of the logger, e.g. the run id.
 
     Returns
     -------
@@ -38,19 +63,21 @@ def create_logger(name: str, logfile_path: Path = None):
     # Only create new logger if it does not exist already for the respective module,
     # otherwise the log output would be printed x times because a new logger is
     # created everytime the respective module is called.
-    if not logger.hasHandlers():
+    # 'logger.handlers' instead of 'hasHandlers()': hasHandlers() also counts handlers
+    # of parent loggers, e.g. a root logger configured by another package.
+    if not logger.handlers:
         logger.setLevel(logging.DEBUG)
+        logger.propagate = False  # Do not pass messages on to the root logger (no duplicates)
 
-        formatter = logging.Formatter('%(asctime)s:%(name)s:%(levelname)s  %(message)s')
-
-        file_handler = logging.FileHandler(logfile_path)
-        file_handler.setLevel(logging.DEBUG)
-        file_handler.setFormatter(formatter)
+        if logfile_path:
+            file_handler = logging.FileHandler(logfile_path, encoding='utf-8')
+            file_handler.setLevel(LOGFILE_LEVEL)
+            file_handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)-7s %(message)s'))
+            logger.addHandler(file_handler)
 
         stream_handler = logging.StreamHandler(stream=sys.stdout)
-        stream_handler.setFormatter(formatter)
-
-        logger.addHandler(file_handler)
+        stream_handler.setLevel(CONSOLE_LEVEL)
+        stream_handler.setFormatter(ConsoleFormatter())
         logger.addHandler(stream_handler)
 
     return logger

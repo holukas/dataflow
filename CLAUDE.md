@@ -154,6 +154,14 @@ whole job). Stages:
 - **frequency detection**: `common/times.py:DetectFrequency` infers the time resolution and compares
   it against the config's `data_raw_freq`.
 
+- **Logging** (`dataflow/common/logger.py`): one logger per run (name = run id) with two handlers.
+  The console (INFO, `HH:MM:SS message`, `WARNING:` prefix) shows only the run header, file counts
+  per filetype, two lines per file (`[n/N]`), warnings and the run summary; keep it short and plain
+  ASCII (it is appended to cron log files on gl-calcs). Details go to the log file
+  `0-0_<run_id>.log` with `self.log.debug(...)`: settings, filetype order, every file, one line per
+  uploaded variable. Counts for the per-file line and the summary are collected in
+  `_loop_file_dataframes` (returns `filestats`) and `self.stats`. Do not use `print()`.
+
 - **PageBuilder** (`dataflow/pagebuilder/`): Jinja2-based HTML report generation (filescanner/
   varscanner tables). Currently **not wired into the run** — the call sites in `main.py` are commented
   out.

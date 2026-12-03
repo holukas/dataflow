@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.0.0 | unreleased
+
+### Shorter console output, details in the log file
+
+The console showed every found file, every variable and many blank lines (e.g. 2,140 lines for 6
+EddyPro files). The console now shows only what is needed to follow a run, the log file
+`0-0_<run_id>.log` keeps the details (in `dataflow.common.logger`, `dataflow.main`,
+`dataflow.filescanner.filescanner`).
+
+- Console (level INFO): a short header (version, site/datatype/filegroup, source folder, bucket, dry
+  run or upload, output folder), the number of files per filetype, two lines per file (`[n/N]`
+  filename, then filetype, rows, period, time resolution and the number of variables uploaded,
+  empty and not in the config), and a summary at the end (duration, files processed/skipped,
+  variables). Format `HH:MM:SS message`, plain ASCII, so it also works in cron log files.
+- Warnings (`WARNING:` prefix) only when something needs attention: skipped files (0 bytes, no
+  valid timestamps, ignored filetype), a detected time resolution that differs from the filetype
+  config, no files found, variables with units that are not in `units.yaml` (once per run), files
+  that `FileTypeReader` could only read with its fallback for bad rows.
+- Log file (level DEBUG): all settings, the available filetypes in the order they are checked,
+  every found file with its filetype, one line per uploaded variable (raw name, field, units,
+  measurement, number of values), one line per file with the variables without data. Variables
+  that are not in the config are no longer listed one by one, they are in report
+  `3-3_*_varscanner_vars_not_greenlit.csv`. The logger name (run id) is no longer repeated on
+  every line.
+- Removed `dataflow.common.logblocks` (blank lines and spacer lines).
+- No change to what is uploaded and no change to the CSV reports (`1-*`, `2-*`, `3-*`).
+
 ## v0.23.0 | 5 Nov 2026
 
 ### New filetype settings: priority and reuse of `data_vars`

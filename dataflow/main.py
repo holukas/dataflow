@@ -5,6 +5,7 @@
 # https://docs.influxdata.com/influxdb/cloud/tools/client-libraries/python/#query-data-from-influxdb-with-python
 import datetime as dt
 import fnmatch
+import time
 # Ignore future warnings for pandas 3.0
 import warnings
 from itertools import chain
@@ -26,7 +27,7 @@ try:
     from .filetypereader.funcs import get_conf_filetypes, read_configfile, remove_unnamed_cols, \
         rename_unnamed_units, add_units_row, remove_index_duplicates, sort_timestamp, sanitize_data, \
         remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols
-    from .common import logger, cli, logblocks
+    from .common import logger, cli
     from .common.times import make_run_id, DetectFrequency, add_timezone_to_timestamp
     from .rawfuncs import ch_cha, ch_fru, common
     from .filetypereader.special_format_alternating import special_format_alternating
@@ -38,7 +39,7 @@ except ImportError:
     from dataflow.filetypereader.funcs import get_conf_filetypes, read_configfile, remove_unnamed_cols, \
         rename_unnamed_units, add_units_row, remove_index_duplicates, sort_timestamp, sanitize_data, \
         remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols
-    from common import logger, cli, logblocks
+    from common import logger, cli
     from common.times import make_run_id, DetectFrequency, add_timezone_to_timestamp
     from rawfuncs import ch_cha, ch_fru, common
     from filetypereader.special_format_alternating import special_format_alternating
@@ -100,6 +101,8 @@ class DataFlow:
         self.nrows = nrows
         self.testupload = testupload  # If True, upload data to 'a' bucket in database
         self.ingest = ingest  # If False, the upload part of the script will be skipped
+        self.t_start = time.perf_counter()
+        self.started = dt.datetime.now()
 
         # Read configs
         (self.conf_filetypes,
@@ -131,6 +134,10 @@ class DataFlow:
         self.filedata_details_df = pd.DataFrame()  # Collect info about data for each file
         self.vars_empty_not_uploaded = []  # Variables that were found to contain no data
 
+        # Counts for the run summary, filled by _varscanner
+        self.stats = dict(files_done=0, files_skipped=0, uploaded=0, empty=0, not_greenlit=0,
+                          units_undefined=set(), freq_mismatch=0)
+
         self.run()
 
     def run(self):
@@ -138,14 +145,15 @@ class DataFlow:
 
         # Check if any files were found
         if len(self.filescanner_filetypes_df) == 0:
-            self.log.info(f"(!)No files found for filegroup {self.filegroup} in folder {self.dir_source}.")
+            self.log.warning(f"No files with a filetype found for filegroup {self.filegroup} "
+                             f"in {self.dir_source}, nothing to do.")
         else:
             self._varscanner()
+        self._log_end()
 
     def _filescanner(self) -> tuple[pd.DataFrame, Path]:
         """Call FileScanner"""
-        self.log.info(f"")
-        self.log.info(f"Calling FileScanner ...")
+        self.log.debug(f"Scanning {self.dir_source} for files ...")
         filescanner = FileScanner(dir_src=self.dir_source,
                                   site=self.site,
                                   datatype=self.datatype,
@@ -169,10 +177,20 @@ class DataFlow:
             filescanner_filetypes_df[~filescanner_filetypes_df['filename'].duplicated(keep='first')]
         filescanner_filetypes_df.to_csv(filepath_filescanner_filetypes_df, index=False)
 
-        self.log.info(f"FILESCANNER found a filetype for "
-                      f"{len(filescanner_filetypes_df)} of {len(filescanner_df)} files:")
+        # Summary: console shows counts per filetype, the log file lists every file
+        n_all = len(filescanner_df)
+        n_ft = len(filescanner_filetypes_df)
+        _kept = f" (newest {n_all} of {filescanner.n_found} kept, -n {self.newestfiles})" \
+            if self.newestfiles and filescanner.n_found > n_all else ""
+        _ign = f", {filescanner.n_ignored} skipped by extension/name" if filescanner.n_ignored else ""
+        self.log.info(f"Files: {n_all} found{_kept}, {n_ft} with filetype, "
+                      f"{n_all - n_ft} without filetype{_ign}")
+        for ft, n in filescanner_filetypes_df['config_filetype'].value_counts().sort_index().items():
+            self.log.info(f"  {n:>5}  {ft}")
         for rix, row in filescanner_filetypes_df.iterrows():
-            self.log.info(f"    {row['filename']}  -->  {row['config_filetype']}")
+            self.log.debug(f"File with filetype: {row['filename']}  ->  {row['config_filetype']}")
+        for rix, row in filescanner_df.loc[filescanner_df['config_filetype'] == '-not-defined-'].iterrows():
+            self.log.debug(f"File without filetype: {row['filepath']}")
 
         # Files without filetypes
         outfile = self.dir_out_run / f"1-2_{self.run_id}_filescanner_filetype_not_defined.csv"
@@ -197,29 +215,28 @@ class DataFlow:
                                      timeout=999_000, enable_gzip=True)
         # self.client = get_client(conf_db=self.conf_db)
 
-        # Log
-        logblocks.log_varscanner_start(log=self.log,
-                                       run_id=self.run_id,
-                                       filescanner_df_outfilepath=self.filepath_filescanner_filetypes_df,
-                                       logfile_name=self.logfile_name)
-
-        for file_ix, file_info in self.filescanner_filetypes_df.iterrows():
+        n_files = len(self.filescanner_filetypes_df)
+        for file_num, (file_ix, file_info) in enumerate(self.filescanner_filetypes_df.iterrows(), start=1):
 
             config_filetype = file_info['config_filetype']
             filetypeconf = self.conf_filetypes[config_filetype]
             filepath = file_info['filepath']
+            tag = f"[{file_num}/{n_files}]"  # Prefix for all console lines about this file
+            self.log.info(f"{tag} {file_info['filename']}")
+            self.log.debug(f"{tag} {filepath}  ->  {config_filetype}")
 
             # Check if filetype is allowed for varscanner, if not then continue with next filetype in for-loop
             ok = self._check_filetype_allowed(config_filetype=config_filetype)
             if not ok:
-                self.log.info(f"### (!)WARNING: filetype {config_filetype} is not allowed "
-                              f"and will be skipped.")
+                self._skip_file(tag, f"filetype {config_filetype} is ignored "
+                                     f"(can_be_used_by_filescanner: false)")
                 continue
 
             # Skip files w/ filesize zero
             ok = self._check_filesize_zero(filesize=file_info['filesize'],
                                            filepath=filepath)
             if not ok:
+                self._skip_file(tag, "file is empty (0 bytes)")
                 continue  # Continue with next file in for-loop
 
             # Read data file with config for this filetype
@@ -229,6 +246,8 @@ class DataFlow:
 
             # Remove rows that do not contain a timestamp
             no_date = file_df.index.isnull()
+            if no_date.sum() > 0:
+                self.log.debug(f"{tag} Removed {no_date.sum()} of {len(file_df)} rows without valid timestamp.")
             file_df = file_df.loc[file_df.index[~no_date]]
 
             # Skip empty dataframes
@@ -240,6 +259,7 @@ class DataFlow:
             # which yields filesizes > 0 and thus the script tries to read it. However, since
             # data are completely empty, this yields an empty dataframe.
             if file_df.empty:
+                self._skip_file(tag, "no data rows with a valid timestamp")
                 continue
 
             # Format special formats to regular data structure
@@ -276,17 +296,55 @@ class DataFlow:
                                                exponential_base=2)) as write_api:
                 # with self.write_api as write_api:
 
-                self._loop_file_dataframes(
+                filestats = self._loop_file_dataframes(
                     filename=file_info['filename'],
                     file_df=file_df,
                     filetypeconf=filetypeconf,
                     config_filetype=config_filetype,
                     db_bucket=file_info['db_bucket'],
                     missed_ids=missed_ids,
-                    write_api=write_api)
+                    write_api=write_api,
+                    ftag=tag)
+
+            self._log_file_result(tag=tag, config_filetype=config_filetype, filestats=filestats)
 
         # Store info about filetypes and found variables to CSV files
         self._store_info_csv()
+
+    def _skip_file(self, tag: str, reason: str) -> None:
+        """Log a skipped file (console warning) and count it for the run summary"""
+        self.stats['files_skipped'] += 1
+        self.log.warning(f"{tag} skipped: {reason}")
+
+    def _log_file_result(self, tag: str, config_filetype: str, filestats: dict) -> None:
+        """One console line per processed file, and add its counts to the run summary"""
+        s = filestats
+        st = self.stats
+        st['uploaded'] += s['uploaded']
+        st['empty'] += s['empty']
+        st['not_greenlit'] += s['not_greenlit']
+        st['units_undefined'].update(s['units_undefined'])
+        st['freq_mismatch'] += 1 if s['freq_mismatch'] else 0  # Count files, not dataframes
+
+        if s['rows'] == 0:
+            self._skip_file(tag, "no data after formatting (all values missing)")
+            return
+        st['files_done'] += 1
+
+        period = f"{s['first']:%Y-%m-%d %H:%M} .. {s['last']:%Y-%m-%d %H:%M}"
+        freqs = ", ".join(sorted(set(str(f) for f in s['freqs'])))
+        action = "uploaded" if self.ingest else "checked"
+        details = [f"{s['uploaded']} vars {action}"]
+        if s['empty']:
+            details.append(f"{s['empty']} empty")
+        if s['not_greenlit']:
+            details.append(f"{s['not_greenlit']} not in config")
+        if s['rawfunc']:
+            details.append(f"{s['rawfunc']} from rawfunc")
+        self.log.info(f"{' ' * len(tag)} {config_filetype} | {s['rows']} rows {period} | {freqs} | "
+                      f"{', '.join(details)}")
+        for detected, expected in s['freq_mismatch']:
+            self.log.warning(f"{tag} time resolution: detected {detected}, filetype config says {expected}")
 
     def _store_info_csv(self) -> None:
 
@@ -331,7 +389,11 @@ class DataFlow:
         return data_raw_freq
 
     def _loop_file_dataframes(self, filename, file_df, filetypeconf, config_filetype,
-                              db_bucket, missed_ids, write_api):
+                              db_bucket, missed_ids, write_api, ftag: str = '') -> dict:
+        """Upload all variables of all dataframes of one file, return counts for the logs"""
+
+        filestats = dict(rows=0, first=None, last=None, freqs=[], freq_mismatch=[],
+                         uploaded=0, empty=0, not_greenlit=0, rawfunc=0, units_undefined=set())
 
         # Format data collection, for each df in list
         for df_ix, df in enumerate(file_df):
@@ -342,6 +404,7 @@ class DataFlow:
             # from a dead sensor) would remove all rows and the complete file would be
             # skipped, although it contains data.
             if df.dropna(how='all').empty:
+                self.log.debug(f"{ftag} Dataframe #{df_ix + 1} of {len(file_df)} contains no data, skipped.")
                 continue
 
             # Special format -ALTERNATING- has a second set of data_vars
@@ -377,6 +440,19 @@ class DataFlow:
                                                   pd.DataFrame.from_dict([cur_filedata_details])],
                                                  axis=0, ignore_index=True)
 
+            # Counts for the logs
+            filestats['rows'] += len(df.index)
+            filestats['first'] = df.index[0] if filestats['first'] is None else min(filestats['first'], df.index[0])
+            filestats['last'] = df.index[-1] if filestats['last'] is None else max(filestats['last'], df.index[-1])
+            filestats['freqs'].append(detected_freqs['freq_detected'])
+            if detected_freqs['freq_match'] is False:
+                filestats['freq_mismatch'].append((detected_freqs['freq_detected'], data_raw_freq))
+            self.log.debug(f"{ftag} Dataframe #{df_ix + 1} of {len(file_df)}: {len(df.index)} rows, "
+                           f"{len(df.columns)} columns, {df.index[0]} .. {df.index[-1]}, "
+                           f"time resolution detected {detected_freqs['freq_detected']} "
+                           f"(config {data_raw_freq}), special format {filetypeconf['data_special_format']}, "
+                           f"missed ids {missed_ids}")
+
             # Add timezone info
             if not df.index.tzinfo:
                 timezone_offset_to_utc_hours = int(filetypeconf['data_timestamp_timezone_offset_to_utc_hours'])
@@ -403,6 +479,7 @@ class DataFlow:
                     for c in new_cols:
                         if c in existing_cols:
                             df = df.drop(c, axis=1, inplace=False)
+                filestats['rawfunc'] += len(new_cols)
                 # Add new variables calculated with rawfuncs to main dataframe
                 df = pd.concat([df, newdata_df], axis=1).copy()
                 df = df.sort_index(axis=0, inplace=False)
@@ -410,10 +487,13 @@ class DataFlow:
                 data_vars = {**data_vars, **newdata_vars}  # Merge two dicts
 
             # Loop over variables
+            empty_vars = []  # Variables without data in this dataframe
             for var in df.columns.to_list():
                 counter += 1
                 isavailable = self._check_if_vardata_available(series=df[var])
                 if not isavailable:
+                    filestats['empty'] += 1
+                    empty_vars.append(var[0])
                     continue
 
                 # Collect varinfo
@@ -486,41 +566,37 @@ class DataFlow:
                         var_df[tag] = newvar[tag]
                     var_df['varname'] = newvar['field']  # Store 'field' ('_field' in influxdb) also as tag
 
+                    # Log file only: one line per variable
+                    _action = "upload" if self.ingest else "dry run, not uploaded"
+                    self.log.debug(f"{ftag} var {counter}/{numvars} {_action}: {newvar['raw_varname']} -> "
+                                   f"{newvar['field']} [{newvar['units']}] measurement={newvar['measurement']} "
+                                   f"n={len(var_df)} bucket={newvar['db_bucket']}")
+                    if newvar['units'] == '-not-defined-':
+                        filestats['units_undefined'].add(f"{newvar['field']} ({newvar['raw_units']})")
+
                     if self.ingest:
                         # Write to db
-                        # Output also the source file to log
-                        logtxt = f"--> UPLOAD TO DATABASE BUCKET {newvar['db_bucket']}:  " \
-                                 f"{newvar['raw_varname']} as {newvar['field']}  " \
-                                 f"Var #{counter} of {numvars}"
-                        self.log.info(logtxt) if self.log else print(logtxt)
-
                         write_api.write(newvar['db_bucket'],
                                         record=var_df,
                                         data_frame_measurement_name=newvar['measurement'],
                                         data_frame_tag_columns=tags,
                                         write_precision='s')
-                    else:
-                        logtxt = f"XXX ingest={self.ingest} SELECTED XXX NO UPLOAD XXX TO DATABASE BUCKET {newvar['db_bucket']}:  " \
-                                 f"{newvar['raw_varname']} as {newvar['field']}  " \
-                                 f"Var #{counter} of {numvars}"
-
-                        self.log.info(logtxt) if self.log else print(logtxt)
+                    filestats['uploaded'] += 1
+                else:
+                    # Not listed in the log, see report 3-3_*_varscanner_vars_not_greenlit.csv
+                    filestats['not_greenlit'] += 1
 
                 # todo Add var to found vars in overview of found variables
                 self.varscanner_df = pd.concat([self.varscanner_df, pd.DataFrame.from_dict([newvar])],
                                                axis=0, ignore_index=True)
 
-            if self.log:
-                self.log.info(f"\n")
-                self.log.info(f"*** FINISHED DATA UPLOAD FOR FILETYPE {newvar['config_filetype']}.")
-                self.log.info(f"*** database bucket: {newvar['db_bucket']}.")
-                self.log.info(f"*** first date: {newvar['first_date']}")
-                self.log.info(f"*** last date: {newvar['last_date']}")
-                self.log.info(f"\n")
+            if empty_vars:
+                self.log.debug(f"{ftag} {len(empty_vars)} variables without data, not uploaded: "
+                               f"{', '.join(str(v) for v in empty_vars)}")
+            self.log.debug(f"{ftag} Finished dataframe #{df_ix + 1} of {cur_filedata_details['n_dataframes']} "
+                           f"of file {filename} (bucket {db_bucket}).")
 
-            self.log.info(f"Finished uploading data from file {filename} to database bucket {db_bucket}.")
-            self.log.info(f"Finished uploading data from file {filename} / "
-                          f"dataframe #{df_ix + 1} of {cur_filedata_details['n_dataframes']} to database bucket {db_bucket}.")
+        return filestats
 
     def _create_rawfunc_vars(self, df, data_vars):
         # Check if any raw data variables are calculated or corrected with a *rawfunc* function
@@ -538,11 +614,8 @@ class DataFlow:
                 newdata_df, newdata_vars = self._execute_rawfuncs(
                     rawfunc_df=rawfunc_df,
                     data_vars=data_vars)
-                self.log.info("")
-                self.log.info(f">>> Executed additional functions using "
-                              f"columns {rawfunc_cols}, using the setting 'rawfunc' ...")
-                self.log.info(f"The following new or corrected columns were created: "
-                              f"{newdata_df.columns.tolist()}")
+                self.log.debug(f"Executed rawfuncs on columns {rawfunc_cols}, "
+                               f"new or corrected columns: {newdata_df.columns.tolist()}")
         return newdata_df, newdata_vars
 
     def create_varentry(self, rawvar, data_vars, filetypeconf, config_filetype, to_bucket,
@@ -786,8 +859,6 @@ class DataFlow:
         if series.dropna().empty:
             isavailable = False
             self.vars_empty_not_uploaded.append(series.name)
-            logtxt = f"### (!)VARIABLE WARNING: NO DATA ###: Variable {series.name} is empty and will be skipped."
-            self.log.info(logtxt) if self.log else print(logtxt)
         return isavailable
 
     def _detect_frequency(self, df, data_raw_freq) -> dict:
@@ -891,17 +962,13 @@ class DataFlow:
 
     def _readfile(self, filepath, config_filetype, filetypeconf):
         # Read data of current file
-        self.log.info(f"")
-        self.log.info(f"")
-        self.log.info(f"")
-        self.log.info(f">>> Reading file {filepath} ...")
-        self.log.info(f">>>     filetype: {config_filetype}")
-        self.log.info(f">>> ")
-        # filetypeconf = self.conf_filetypes[filetype]
+        self.log.debug(f"Reading file {filepath} with filetype {config_filetype} ...")
         file_df = FileTypeReader(filepath=filepath,
                                  filetype=config_filetype,
                                  filetypeconf=filetypeconf,
-                                 nrows=self.nrows).get_data()
+                                 nrows=self.nrows,
+                                 logger=self.log).get_data()
+        self.log.debug(f"Read {file_df.shape[0]} rows and {file_df.shape[1]} columns.")
 
         return file_df
 
@@ -965,9 +1032,7 @@ class DataFlow:
         # TODO HIER WEITER GZIP uncompressed filesize 0
 
         if filesize == 0:
-            logtxt = f"(!)Skipping file {filepath} " \
-                     f"because filesize is {filesize}"
-            self.log.info(logtxt)
+            self.log.debug(f"Skipping file {filepath} because its file size is 0.")
             return False
         else:
             return True
@@ -975,13 +1040,7 @@ class DataFlow:
     def _check_filetype_allowed(self, config_filetype) -> bool:
         """Check if filetype is allowed for varscanner."""
         if str(config_filetype).endswith('-IGNORE'):
-            logtxt = (
-                f"(!)Ignoring filetype {config_filetype} "
-                f"because this filetype is ignored, see settings in config "
-                f"can_be_used_by_filescanner: false, which then sets "
-                f"config_filetype={config_filetype}"
-            )
-            self.log.info(logtxt)
+            self.log.debug(f"Ignoring filetype {config_filetype}: can_be_used_by_filescanner is false.")
             return False
         else:
             return True
@@ -1239,39 +1298,66 @@ class DataFlow:
         return dir_source
 
     def _log_start(self):
-        """Basic information for the log file"""
-        self.log.info(f"SFN-DATAFLOW")
-        self.log.info(f"============")
-        self.log.info(f"     script version:  {self.version}")
-        self.log.info(f"     run id:  {self.run_id}")
-        self.log.info(f"     run output directory (logs):  {self.dir_out_run}")
-        self.log.info(f"     run output directory (html):  {self.dir_out_run}")
-        self.log.info(f"     source directory:  {self.dir_source}")
-        self.log.info(f"     script args:")
-        self.log.info(f"         site: {self.site}")
-        self.log.info(f"         datatype: {self.datatype}")
-        self.log.info(f"         access: {self.access}")
-        self.log.info(f"         filegroup: {self.filegroup}")
-        # self.logger.info(f"         mode: {self.mode}")
-        self.log.info(f"         dirconf: {self.dirconf}")
-        self.log.info(f"         year: {self.year}")
-        self.log.info(f"         month: {self.month}")
-        self.log.info(f"         filelimit: {self.filelimit}")
-        self.log.info(f"         newestfiles: {self.newestfiles}")
+        """Run header: short on the console, all settings in the log file"""
+        _period = "all years" if not self.year else             (f"{self.year}" if not self.month else f"{self.year}-{str(self.month).zfill(2)}")
+        _bucket = "a (test upload)" if self.testupload else f"{self.site}_{self.datatype}"
+        _mode = "upload to database" if self.ingest else "DRY RUN, nothing is written to the database"
+        _limits = [f"{k} {v}" for k, v in [('filelimit', self.filelimit), ('newestfiles', self.newestfiles),
+                                           ('nrows', self.nrows)] if v]
+        self.log.info(f"dataflow {self.version} | {self.started:%Y-%m-%d %H:%M:%S} | "
+                      f"{self.site} {self.datatype} {self.filegroup} | {_period}"
+                      + (f" | {', '.join(_limits)}" if _limits else ""))
+        self.log.info(f"  source:  {self.dir_source}")
+        self.log.info(f"  bucket:  {_bucket} | {_mode}")
+        self.log.info(f"  output:  {self.dir_out_run}")
 
-        # args = vars(self.args)
-
+        # Log file only
+        self.log.debug(f"run id: {self.run_id}")
+        self.log.debug(f"args: site={self.site} datatype={self.datatype} access={self.access} "
+                       f"filegroup={self.filegroup} dirconf={self.dirconf} year={self.year} month={self.month} "
+                       f"filelimit={self.filelimit} newestfiles={self.newestfiles} nrows={self.nrows} "
+                       f"testupload={self.testupload} ingest={self.ingest}")
         self._log_filetype_overview()
 
     def _log_filetype_overview(self):
-        self.log.info("")
-        self.log.info("[AVAILABLE FILETYPES]")
-        self.log.info(f"for {self.site}  {self.filegroup}")
+        """Log file only: available filetypes, in the order they are checked"""
+        self.log.debug(f"{len(self.conf_filetypes)} filetypes for {self.site} {self.datatype} {self.filegroup}, "
+                       f"in the order they are checked:")
         for ft in self.conf_filetypes.keys():
             ft_start = self.conf_filetypes[ft]['filetype_valid_from']
             ft_end = self.conf_filetypes[ft]['filetype_valid_to']
-            self.log.info(f"     {ft}: from {dt.datetime.strftime(ft_start, '%Y-%m-%d %H:%M')} to "
-                          f"{dt.datetime.strftime(ft_end, '%Y-%m-%d %H:%M')}")
+            _prio = self.conf_filetypes[ft].get('filetype_priority', 0)
+            self.log.debug(f"  {ft}: {dt.datetime.strftime(ft_start, '%Y-%m-%d %H:%M')} .. "
+                           f"{dt.datetime.strftime(ft_end, '%Y-%m-%d %H:%M')}"
+                           + (f", priority {_prio}" if _prio else ""))
+
+    def _log_end(self):
+        """Run summary"""
+        st = self.stats
+        n_files = st['files_done'] + st['files_skipped']
+        _secs = time.perf_counter() - self.t_start
+        _duration = f"{_secs:.1f} s" if _secs < 120 else f"{_secs / 60:.1f} min"
+        _action = "uploaded" if self.ingest else "checked (dry run, not uploaded)"
+        self.log.info(f"Done in {_duration}: {st['files_done']} of {n_files} files processed"
+                      + (f", {st['files_skipped']} skipped" if st['files_skipped'] else ""))
+        if n_files:
+            _vars = [f"{st['uploaded']} {_action}"]
+            if st['empty']:
+                _vars.append(f"{st['empty']} empty")
+            if st['not_greenlit']:
+                _vars.append(f"{st['not_greenlit']} not in config (see 3-3_*.csv)")
+            self.log.info(f"  variables: {', '.join(_vars)}")
+        if st['units_undefined']:
+            _names = sorted(st['units_undefined'])
+            _shown = ", ".join(_names[:10]) + (f", ... ({len(_names)} in total)" if len(_names) > 10 else "")
+            _n = f"{len(_names)} variable has" if len(_names) == 1 else f"{len(_names)} variables have"
+            self.log.warning(f"{_n} units that are not in units.yaml and "
+                             f"get units '-not-defined-': {_shown}")
+        if st['freq_mismatch']:
+            _n = "1 file has" if st['freq_mismatch'] == 1 else f"{st['freq_mismatch']} files have"
+            self.log.warning(f"{_n} a time resolution that differs from the filetype config "
+                             f"(see 2-0_*.csv)")
+        self.log.info(f"  reports and log: {self.dir_out_run}")
 
     # # PageBuilder: build HTML page
     # PageBuilderMeasurements(site=site,

@@ -14,13 +14,6 @@ from pathlib import Path
 import pandas as pd
 from numpy import arange
 
-try:
-    # For CLI
-    from ..common import logblocks
-except:
-    # For BOX
-    from dataflow.common import logblocks
-
 
 class FileScanner:
     """
@@ -73,7 +66,9 @@ class FileScanner:
         # During test uploads, data are uploaded to 'a' bucket.
         self.db_bucket = f"{self.site}_{self.datatype}" if not self.testupload else 'a'
 
-        logblocks.log_start(logger=self.logger, class_id=self.class_id)
+        # Counts for the run summary
+        self.n_ignored = 0  # Files skipped because of ignored_extensions or ignored_strings
+        self.n_found = 0  # Files found before 'newestfiles' was applied
 
         self.filescanner_df = self._init_df()
 
@@ -243,6 +238,7 @@ class FileScanner:
                         ignore = True
 
                 if ignore:
+                    self.n_ignored += 1
                     continue
 
                 filenum += 1
@@ -250,8 +246,6 @@ class FileScanner:
                 if self.filelimit:
                     if filenum > self.filelimit:
                         break
-
-                self.logger.info(f"{self.class_id} Found file #{filenum}: {filename}")
 
                 newfile = dict(site=self.site,
                                filegroup=self.filegroup,
@@ -264,16 +258,14 @@ class FileScanner:
                 # Path(newfile['filepath']).stat().st_ctime
 
                 newfile = self._detect_filetype(newfile=newfile)
+                self.logger.debug(f"Found file #{filenum}: {newfile['filepath']}  "
+                                  f"(size {newfile['filesize']} B, mtime {newfile['filemtime']})  "
+                                  f"-> {newfile['config_filetype']}")
 
                 # Some filetypes are not allowed for filescanner
                 if newfile['config_filetype'] == '-ignored-':
-                    logtxt = (
-                        f"(!)Ignoring file {newfile['filepath']} "
-                        f"because this filetype is ignored, see settings in config "
-                        f"can_be_used_by_filescanner: false, which then sets "
-                        f"config_filetype={newfile['config_filetype']}"
-                    )
-                    self.logger.info(logtxt)
+                    self.logger.debug(f"Ignoring file {newfile['filepath']}: its filetype is ignored "
+                                      f"(can_be_used_by_filescanner: false)")
                     # ignored_files.append(filename)
                     # continue
 
@@ -288,7 +280,9 @@ class FileScanner:
                 for key in newfile.keys():
                     self.filescanner_df.loc[filenum, key] = newfile[key]
 
-        self.logger.info(f"{self.class_id} Found {self.filescanner_df.__len__()} files.")
+        self.n_found = len(self.filescanner_df)
+        self.logger.debug(f"Found {self.n_found} files in {self.dir_src} "
+                          f"({self.n_ignored} skipped because of their extension or name).")
 
         # Filedate needs to be datetime, strings converted to NaT
         self.filescanner_df['filedate'] = pd.to_datetime(self.filescanner_df['filedate'], errors='coerce',
@@ -302,26 +296,16 @@ class FileScanner:
             # self.filescanner_df \
             #     = self.filescanner_df.sort_values(by='filedate', axis=0, inplace=False, ascending=False)
             self.filescanner_df = self.filescanner_df.head(self.newestfiles)
-            self.logger.info(f"{self.class_id} Keeping {self.newestfiles} newest files, "
-                             f"based on file modification time.")
-        else:
-            self.logger.info(f"{self.class_id} Keeping all {self.filescanner_df.__len__()} files.")
+            self.logger.debug(f"Keeping the {self.newestfiles} newest of {self.n_found} files "
+                              f"(by file modification time, all files count, also files without filetype).")
 
         # Sort
         _sortby = 'filename'
         self.filescanner_df = self.filescanner_df.sort_values(by=_sortby, axis=0, inplace=False)
-        self.logger.info(f"{self.class_id} Sorting found files by {_sortby}.")
 
         # Reset index, starting at 1
         # self.filescanner_df=self.filescanner_df.reset_index(drop=True)
         self.filescanner_df.index = arange(1, len(self.filescanner_df) + 1)
-
-        # Show filescanner_df
-        self.logger.info(f"{self.class_id} Files:")
-        for ix, row in self.filescanner_df.iterrows():
-            self.logger.info(f"{self.class_id}  File #{ix}: {dict(row)}.")
-
-        logblocks.log_end(logger=self.logger, class_id=self.class_id)
 
     def _mtime(self, filepath) -> str:
         """File modification time"""
