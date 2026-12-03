@@ -27,6 +27,79 @@ EddyPro files). The console now shows only what is needed to follow a run, the l
 - Removed `dataflow.common.logblocks` (blank lines and spacer lines).
 - No change to what is uploaded and no change to the CSV reports (`1-*`, `2-*`, `3-*`).
 
+### Planned: fixes from the code audit (open issues, milestone v1.0.0)
+
+A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
+labelled `severity: high`, `severity: medium` or `severity: low`; small, low-risk changes are also
+labelled `quick win` (marked *quick* below). Move each item to the list of changes above when it is
+fixed.
+
+High:
+
+- [#12](https://github.com/holukas/dataflow/issues/12) One bad file stops the whole run (*quick*)
+- [#13](https://github.com/holukas/dataflow/issues/13) Failed InfluxDB writes are not reported in
+  the run log (*quick*)
+- [#14](https://github.com/holukas/dataflow/issues/14) Unstable tag values (`freq`, `units`) create
+  duplicate series instead of overwriting
+- [#15](https://github.com/holukas/dataflow/issues/15) Missing, unmounted or wrongly cased folders
+  give an empty run with exit code 0 (*quick*)
+- [#16](https://github.com/holukas/dataflow/issues/16) Production (pipx) does not install the
+  library versions tested with `uv.lock` (*quick*)
+
+Medium:
+
+- [#17](https://github.com/holukas/dataflow/issues/17) `.gz` is an ignored extension, so the gzip
+  filetypes can never match (*quick*)
+- [#18](https://github.com/holukas/dataflow/issues/18) Files with the same name in different folders:
+  only the first is uploaded (*quick*)
+- [#19](https://github.com/holukas/dataflow/issues/19) `fnmatch` ignores case on Windows and respects
+  it on Linux (*quick*)
+- [#20](https://github.com/holukas/dataflow/issues/20) `os.walk` order differs between Windows and
+  Linux (*quick*)
+- [#21](https://github.com/holukas/dataflow/issues/21) Rawfunc problems: gain/offset re-applied to
+  derived variables, silent skips, crashes for other sites
+- [#22](https://github.com/holukas/dataflow/issues/22) Rows are dropped during reading and cleaning
+  without a count in the log
+- [#23](https://github.com/holukas/dataflow/issues/23) `ignore_after` and `ignore_between`: only one
+  is applied when both are set (*quick*)
+- [#24](https://github.com/holukas/dataflow/issues/24) Config keys are read without defaults
+- [#25](https://github.com/holukas/dataflow/issues/25) Unreadable folders are skipped without notice
+  (*quick*)
+- [#26](https://github.com/holukas/dataflow/issues/26) Cron: buffered or unencodable console output,
+  exit code 0 on partial failure (*quick*)
+- Speed: [#38](https://github.com/holukas/dataflow/issues/38) `.loc` with duplicate timestamps
+  multiplies rows (*quick*), [#39](https://github.com/holukas/dataflow/issues/39) line-protocol
+  serialization, [#40](https://github.com/holukas/dataflow/issues/40) one `write_api` per run
+  (*quick*), [#41](https://github.com/holukas/dataflow/issues/41) C engine in `pd.read_csv`,
+  [#42](https://github.com/holukas/dataflow/issues/42) vectorized `_to_numeric` (*quick*),
+  [#43](https://github.com/holukas/dataflow/issues/43) tables that grow row by row (*quick*),
+  [#44](https://github.com/holukas/dataflow/issues/44) FileScanner stat calls and walk
+
+Low:
+
+- [#27](https://github.com/holukas/dataflow/issues/27) -ICOSSEQ-: rows of a location can be lost when
+  two locations share a timestamp
+- [#28](https://github.com/holukas/dataflow/issues/28) Installed CLI logs an empty script version
+  (*quick*)
+- [#29](https://github.com/holukas/dataflow/issues/29) Small logic fixes, checklist (*quick*)
+- [#30](https://github.com/holukas/dataflow/issues/30) Fragile filedate parsing; headerless files
+  with `data_vars_from`
+- [#31](https://github.com/holukas/dataflow/issues/31) Dual import pattern: source runs depend on the
+  installed package
+- [#32](https://github.com/holukas/dataflow/issues/32) Broad `except` clauses hide errors (*quick*)
+- [#33](https://github.com/holukas/dataflow/issues/33) Remove dead and unreachable code (*quick*)
+- [#34](https://github.com/holukas/dataflow/issues/34) NAS snapshot or hidden folders may be walked
+  on the Linux mount (check first)
+- [#35](https://github.com/holukas/dataflow/issues/35) File mtime uses the system's local time zone
+- [#36](https://github.com/holukas/dataflow/issues/36) `local_run.py` does not report crashed
+  filegroup processes (*quick*)
+- [#37](https://github.com/holukas/dataflow/issues/37) Check the production output folder in
+  `dirs.yaml` (configs repo) (*quick*)
+- [#47](https://github.com/holukas/dataflow/issues/47) EddyPro L0 filetype uploads `TIMESTAMP_START`
+  as a variable (configs repo) (*quick*)
+- Speed: [#45](https://github.com/holukas/dataflow/issues/45) small per-variable overheads (*quick*),
+  [#46](https://github.com/holukas/dataflow/issues/46) client timeout and batch settings (*quick*)
+
 ## v0.23.0 | 5 Nov 2026
 
 ### New filetype settings: priority and reuse of `data_vars`
