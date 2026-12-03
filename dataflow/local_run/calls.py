@@ -1,23 +1,32 @@
 import argparse
+import sys
 
-from ..common import cli
-from ..main import DataFlow
+from ..common import cli, logger
+from ..main import DataFlow, RunError, EXIT_CANNOT_RUN
 
 
-def run_dataflow(**kwargs):
+def run_dataflow(**kwargs) -> int:
+    """Run dataflow for local/manual runs, returns the exit code (see dataflow.main)"""
+    logger.prepare_console_streams()
     kwargs = dict_to_namespace(kwargs)
-    DataFlow(site=kwargs.site,
-             datatype=kwargs.datatype,
-             year=kwargs.year,
-             month=kwargs.month,
-             access=kwargs.access,
-             nrows=kwargs.nrows,
-             filegroup=kwargs.filegroup,
-             dirconf=kwargs.dirconf,
-             newestfiles=kwargs.newestfiles,
-             filelimit=kwargs.filelimit,
-             testupload=kwargs.testupload,
-             ingest=kwargs.ingest)
+    try:
+        dataflow = DataFlow(site=kwargs.site,
+                            datatype=kwargs.datatype,
+                            year=kwargs.year,
+                            month=kwargs.month,
+                            access=kwargs.access,
+                            nrows=kwargs.nrows,
+                            filegroup=kwargs.filegroup,
+                            dirconf=kwargs.dirconf,
+                            newestfiles=kwargs.newestfiles,
+                            filelimit=kwargs.filelimit,
+                            testupload=kwargs.testupload,
+                            ingest=kwargs.ingest)
+    except RunError as e:
+        print(f"ERROR: dataflow {kwargs.site} {kwargs.datatype} {kwargs.filegroup} cannot run: {e}",
+              file=sys.stderr)
+        return EXIT_CANNOT_RUN
+    return dataflow.exit_code
 
 
 def dict_to_namespace(kwargs):

@@ -5,7 +5,13 @@
 # https://docs.influxdata.com/influxdb/cloud/tools/client-libraries/python/#query-data-from-influxdb-with-python
 import datetime as dt
 import fnmatch
+import logging
+import os
+import re
+import sys
+import threading
 import time
+import traceback
 # Ignore future warnings for pandas 3.0
 import warnings
 from itertools import chain
@@ -14,7 +20,9 @@ from pathlib import Path
 import pandas as pd
 from influxdb_client import InfluxDBClient
 from influxdb_client import WriteOptions
+from influxdb_client.client.exceptions import InfluxDBError
 from pandas import DataFrame
+from urllib3.exceptions import MaxRetryError
 from single_source import get_version
 
 warnings.simplefilter(action='ignore', category=FutureWarning)
@@ -68,6 +76,30 @@ tags = [
     'gain',
     'offset'
 ]
+
+# Exit codes of the CLI, so that cron (and scripts) can see whether a run worked
+EXIT_OK = 0  # All files processed (skipped files, e.g. 0 bytes, are not failures)
+EXIT_CANNOT_RUN = 1  # Run could not start (missing configs or folders) or crashed
+EXIT_PARTIAL = 2  # Run finished, but files failed or database writes failed
+
+# HTTP status codes of failed writes that concern only the data that was sent (e.g. a
+# field type conflict). All other write errors (no connection, wrong token, missing
+# bucket, server error) also affect all following writes, so the run stops uploading.
+_FILE_SPECIFIC_WRITE_ERRORS = (400, 413, 422)
+
+
+class RunError(Exception):
+    """The run cannot start, e.g. a config or a folder is missing"""
+
+
+def _is_windows_path(path) -> bool:
+    """True for paths like 'F:\\data' or '\\\\server\\share' (from dirs.yaml)
+
+    On Linux these are not absolute paths: they would be read as relative paths
+    below the current folder (e.g. the working directory of cron).
+    """
+    s = str(path)
+    return s.startswith('\\\\') or bool(re.match(r'^[A-Za-z]:[\\/]', s))
 
 
 class DataFlow:
@@ -135,21 +167,51 @@ class DataFlow:
         self.vars_empty_not_uploaded = []  # Variables that were found to contain no data
 
         # Counts for the run summary, filled by _varscanner
-        self.stats = dict(files_done=0, files_skipped=0, uploaded=0, empty=0, not_greenlit=0,
-                          units_undefined=set(), freq_mismatch=0)
+        self.stats = dict(files_done=0, files_skipped=0, files_failed=0, files_not_processed=0,
+                          uploaded=0, empty=0, not_greenlit=0, units_undefined=set(), freq_mismatch=0)
+        self.failed_files = []  # (filepath, error) for files that raised an error
 
+        # Database writes, filled by the write callbacks (they run in a background thread)
+        self._write_lock = threading.Lock()
+        self.writes = dict(points_sent=0, points_ok=0, points_failed=0, batches_failed=0,
+                           errors=[], stop_uploads=False)
+
+        self.exit_code = EXIT_OK  # Set at the end of run(), returned by the CLI
         self.run()
 
     def run(self):
-        self.filescanner_filetypes_df, self.filepath_filescanner_filetypes_df = self._filescanner()
+        crashed = False
+        try:
+            self.filescanner_filetypes_df, self.filepath_filescanner_filetypes_df = self._filescanner()
 
-        # Check if any files were found
-        if len(self.filescanner_filetypes_df) == 0:
-            self.log.warning(f"No files with a filetype found for filegroup {self.filegroup} "
-                             f"in {self.dir_source}, nothing to do.")
-        else:
-            self._varscanner()
-        self._log_end()
+            # Check if any files were found
+            if len(self.filescanner_filetypes_df) == 0:
+                self.log.warning(f"No files with a filetype found for filegroup {self.filegroup} "
+                                 f"in {self.dir_source}, nothing to do.")
+            else:
+                self._varscanner()
+        except Exception as e:
+            # Errors in single files are handled in _varscanner, this is for everything else
+            crashed = True
+            self.log.error(f"Run stopped by an unexpected error: {type(e).__name__}: {e}")
+            self.log.debug(f"Traceback:\n{traceback.format_exc()}")
+        finally:
+            self.exit_code = self._get_exit_code(crashed=crashed)
+            self._store_failed_files_csv()
+            self._log_end()
+
+    def _get_exit_code(self, crashed: bool) -> int:
+        if crashed:
+            return EXIT_CANNOT_RUN
+        if self.stats['files_failed'] or self.stats['files_not_processed'] or self.writes['points_failed']:
+            return EXIT_PARTIAL
+        return EXIT_OK
+
+    def _store_failed_files_csv(self) -> None:
+        """Report 4-0: files that raised an error (only written if there are any)"""
+        if self.failed_files:
+            outfile = self.dir_out_run / f"4-0_{self.run_id}_failed_files.csv"
+            pd.DataFrame(self.failed_files, columns=['filepath', 'error']).to_csv(outfile, index=False)
 
     def _filescanner(self) -> tuple[pd.DataFrame, Path]:
         """Call FileScanner"""
@@ -215,101 +277,205 @@ class DataFlow:
                                      timeout=999_000, enable_gzip=True)
         # self.client = get_client(conf_db=self.conf_db)
 
-        n_files = len(self.filescanner_filetypes_df)
-        for file_num, (file_ix, file_info) in enumerate(self.filescanner_filetypes_df.iterrows(), start=1):
+        # Messages of the database client (retries, failed batches) go to the log file
+        # of this run instead of stderr. Failed writes are also counted by the write
+        # callbacks and shown on the console (see _on_write_error).
+        lib_logger = logging.getLogger('influxdb_client')
+        lib_handlers = [h for h in self.log.handlers if isinstance(h, logging.FileHandler)]
+        for h in lib_handlers:
+            lib_logger.addHandler(h)
+        lib_propagate = lib_logger.propagate
+        lib_logger.propagate = False
 
-            config_filetype = file_info['config_filetype']
-            filetypeconf = self.conf_filetypes[config_filetype]
-            filepath = file_info['filepath']
-            tag = f"[{file_num}/{n_files}]"  # Prefix for all console lines about this file
-            self.log.info(f"{tag} {file_info['filename']}")
-            self.log.debug(f"{tag} {filepath}  ->  {config_filetype}")
+        try:
+            n_files = len(self.filescanner_filetypes_df)
+            for file_num, (file_ix, file_info) in enumerate(self.filescanner_filetypes_df.iterrows(), start=1):
+                tag = f"[{file_num}/{n_files}]"  # Prefix for all console lines about this file
 
-            # Check if filetype is allowed for varscanner, if not then continue with next filetype in for-loop
-            ok = self._check_filetype_allowed(config_filetype=config_filetype)
-            if not ok:
-                self._skip_file(tag, f"filetype {config_filetype} is ignored "
-                                     f"(can_be_used_by_filescanner: false)")
-                continue
+                if self.writes['stop_uploads']:
+                    # The database cannot be reached (or rejects all writes), all further
+                    # uploads would fail as well, after minutes of retries per file.
+                    self.stats['files_not_processed'] = n_files - file_num + 1
+                    self.log.error(f"Stopped before file {tag}: uploads to the database fail "
+                                   f"({self.stats['files_not_processed']} files not processed).")
+                    break
 
-            # Skip files w/ filesize zero
-            ok = self._check_filesize_zero(filesize=file_info['filesize'],
-                                           filepath=filepath)
-            if not ok:
-                self._skip_file(tag, "file is empty (0 bytes)")
-                continue  # Continue with next file in for-loop
+                self.log.info(f"{tag} {file_info['filename']}")
+                try:
+                    self._process_file(file_info=file_info, tag=tag)
+                except Exception as e:
+                    # One bad file must not stop the run: log it, remember it, continue
+                    self.stats['files_failed'] += 1
+                    self.failed_files.append((str(file_info['filepath']), f"{type(e).__name__}: {e}"))
+                    self.log.error(f"{tag} FAILED, file skipped: {type(e).__name__}: {e}")
+                    self.log.debug(f"{tag} Traceback:\n{traceback.format_exc()}")
+                    if self.ingest:
+                        self.log.debug(f"{tag} Variables of this file that were written before the "
+                                       f"error stay in the database.")
+        finally:
+            for h in lib_handlers:
+                lib_logger.removeHandler(h)
+            lib_logger.propagate = lib_propagate
+            # Store info about filetypes and found variables to CSV files, also when
+            # the loop was interrupted
+            self._store_info_csv()
 
-            # Read data file with config for this filetype
-            file_df = self._readfile(filepath=filepath,
-                                     config_filetype=config_filetype,
-                                     filetypeconf=filetypeconf)
+    def _process_file(self, file_info: pd.Series, tag: str) -> None:
+        """Read, format and upload one file"""
+        config_filetype = file_info['config_filetype']
+        filetypeconf = self.conf_filetypes[config_filetype]
+        filepath = file_info['filepath']
+        self.log.debug(f"{tag} {filepath}  ->  {config_filetype}")
 
-            # Remove rows that do not contain a timestamp
-            no_date = file_df.index.isnull()
-            if no_date.sum() > 0:
-                self.log.debug(f"{tag} Removed {no_date.sum()} of {len(file_df)} rows without valid timestamp.")
-            file_df = file_df.loc[file_df.index[~no_date]]
+        # Check if filetype is allowed for varscanner, if not then continue with next file
+        ok = self._check_filetype_allowed(config_filetype=config_filetype)
+        if not ok:
+            self._skip_file(tag, f"filetype {config_filetype} is ignored "
+                                 f"(can_be_used_by_filescanner: false)")
+            return
 
-            # Skip empty dataframes
-            # It is possible that a file contains data that result in an empty dataframe,
-            # one example would be if the file only contains one row of data with '0,0,0,...'.
-            # In such a case the filesize is > 0 and thus the previous filesize test is passed
-            # but the file needs to be skipped.
-            # Similarly, the dataframe can be empty if an empty file was compressed (gzip),
-            # which yields filesizes > 0 and thus the script tries to read it. However, since
-            # data are completely empty, this yields an empty dataframe.
-            if file_df.empty:
-                self._skip_file(tag, "no data rows with a valid timestamp")
-                continue
+        # Skip files w/ filesize zero
+        ok = self._check_filesize_zero(filesize=file_info['filesize'],
+                                       filepath=filepath)
+        if not ok:
+            self._skip_file(tag, "file is empty (0 bytes)")
+            return
 
-            # Format special formats to regular data structure
-            missed_ids = '-not-relevant-'
-            if filetypeconf['data_special_format']:
-                file_df, missed_ids = self._format_special_formats(file_df=file_df,
-                                                                   filetypeconf=filetypeconf,
-                                                                   config_filetype=config_filetype)
+        # Read data file with config for this filetype
+        file_df = self._readfile(filepath=filepath,
+                                 config_filetype=config_filetype,
+                                 filetypeconf=filetypeconf)
 
-            # Special formats can return two dataframes stored in a list, make consistent
-            file_df = [file_df] if not isinstance(file_df, list) else file_df
+        # Remove rows that do not contain a timestamp
+        no_date = file_df.index.isnull()
+        if no_date.sum() > 0:
+            self.log.debug(f"{tag} Removed {no_date.sum()} of {len(file_df)} rows without valid timestamp.")
+        file_df = file_df.loc[file_df.index[~no_date]]
 
-            # todo from loopvars in dbc
-            # todo include dbc here?
+        # Skip empty dataframes
+        # It is possible that a file contains data that result in an empty dataframe,
+        # one example would be if the file only contains one row of data with '0,0,0,...'.
+        # In such a case the filesize is > 0 and thus the previous filesize test is passed
+        # but the file needs to be skipped.
+        # Similarly, the dataframe can be empty if an empty file was compressed (gzip),
+        # which yields filesizes > 0 and thus the script tries to read it. However, since
+        # data are completely empty, this yields an empty dataframe.
+        if file_df.empty:
+            self._skip_file(tag, "no data rows with a valid timestamp")
+            return
 
-            # write_api = get_write_api(client=client)
+        # Format special formats to regular data structure
+        missed_ids = '-not-relevant-'
+        if filetypeconf['data_special_format']:
+            file_df, missed_ids = self._format_special_formats(file_df=file_df,
+                                                               filetypeconf=filetypeconf,
+                                                               config_filetype=config_filetype)
 
-            # The WriteApi in batching mode (default mode) is suppose to run as a singleton.
-            # To flush all your data you should wrap the execution using with
-            # client.write_api(...) as write_api: statement or call write_api.close()
-            # at the end of your script.
-            # https://influxdb-client.readthedocs.io/en/stable/usage.html#write
-            # https://influxdb-client.readthedocs.io/en/stable/usage.html#batching
-            with self.client.write_api(
-                    write_options=WriteOptions(batch_size=5_000,  # the number of data point to collect in a batch
-                                               flush_interval=1_000,
-                                               # the number of milliseconds before the batch is written
-                                               # flush_interval=10_000,
-                                               jitter_interval=0,
-                                               # the number of milliseconds to increase the batch flush interval by a random amount
-                                               retry_interval=5_000,
-                                               max_retries=5,
-                                               max_retry_delay=30_000,
-                                               exponential_base=2)) as write_api:
-                # with self.write_api as write_api:
+        # Special formats can return two dataframes stored in a list, make consistent
+        file_df = [file_df] if not isinstance(file_df, list) else file_df
 
-                filestats = self._loop_file_dataframes(
-                    filename=file_info['filename'],
-                    file_df=file_df,
-                    filetypeconf=filetypeconf,
-                    config_filetype=config_filetype,
-                    db_bucket=file_info['db_bucket'],
-                    missed_ids=missed_ids,
-                    write_api=write_api,
-                    ftag=tag)
+        # The WriteApi in batching mode (default mode) is suppose to run as a singleton.
+        # To flush all your data you should wrap the execution using with
+        # client.write_api(...) as write_api: statement or call write_api.close()
+        # at the end of your script.
+        # https://influxdb-client.readthedocs.io/en/stable/usage.html#write
+        # https://influxdb-client.readthedocs.io/en/stable/usage.html#batching
+        # The callbacks report written and failed batches (they run in a background thread).
+        with self._write_lock:
+            points_before = self.writes['points_sent'], self.writes['points_ok'], self.writes['points_failed']
+        with self.client.write_api(
+                write_options=WriteOptions(batch_size=5_000,  # the number of data point to collect in a batch
+                                           flush_interval=1_000,
+                                           # the number of milliseconds before the batch is written
+                                           jitter_interval=0,
+                                           # the number of milliseconds to increase the batch flush interval by a random amount
+                                           retry_interval=5_000,
+                                           max_retries=5,
+                                           max_retry_delay=30_000,
+                                           exponential_base=2),
+                success_callback=self._on_write_success,
+                error_callback=self._on_write_error,
+                retry_callback=self._on_write_retry) as write_api:
 
-            self._log_file_result(tag=tag, config_filetype=config_filetype, filestats=filestats)
+            filestats = self._loop_file_dataframes(
+                filename=file_info['filename'],
+                file_df=file_df,
+                filetypeconf=filetypeconf,
+                config_filetype=config_filetype,
+                db_bucket=file_info['db_bucket'],
+                missed_ids=missed_ids,
+                write_api=write_api,
+                ftag=tag)
 
-        # Store info about filetypes and found variables to CSV files
-        self._store_info_csv()
+        if self.ingest:
+            filestats['points_failed'] = self._check_file_writes(tag=tag, points_before=points_before)
+        self._log_file_result(tag=tag, config_filetype=config_filetype, filestats=filestats)
+
+    @staticmethod
+    def _count_points(data) -> int:
+        """Number of points (lines) in a batch of line protocol"""
+        if not data:
+            return 0
+        newline = b'\n' if isinstance(data, bytes) else '\n'
+        return data.count(newline) + 1
+
+    def _on_write_success(self, conf: tuple, data) -> None:
+        """Callback of the write api: a batch was written"""
+        with self._write_lock:
+            self.writes['points_ok'] += self._count_points(data)
+
+    def _on_write_retry(self, conf: tuple, data, exception: Exception) -> None:
+        """Callback of the write api: a batch failed and will be sent again (log file only)"""
+        self.log.debug(f"Database write failed, retrying: {type(exception).__name__}: {exception}")
+
+    @staticmethod
+    def _describe_write_error(exception: Exception) -> tuple[int | None, str]:
+        """HTTP status (None if there was no response) and a short, readable reason"""
+        if isinstance(exception, InfluxDBError) and exception.response is not None:
+            status = getattr(exception.response, 'status', None)
+            return status, f"HTTP {status}: {exception.message}"
+        if isinstance(exception, MaxRetryError):
+            # No connection (refused, timeout, DNS): the full urllib3 text is very long
+            pool = getattr(exception, 'pool', None)
+            where = f" to {pool.host}:{pool.port}" if pool is not None else ""
+            return None, f"no connection{where} ({type(exception.reason).__name__})"
+        return None, f"{type(exception).__name__}: {exception}"
+
+    def _on_write_error(self, conf: tuple, data, exception: Exception) -> None:
+        """Callback of the write api: a batch could not be written, also after all retries"""
+        n = self._count_points(data)
+        status, reason = self._describe_write_error(exception)
+        self.log.debug(f"Database write error (full): {type(exception).__name__}: {exception}")
+        with self._write_lock:
+            self.writes['points_failed'] += n
+            self.writes['batches_failed'] += 1
+            if len(self.writes['errors']) < 20:
+                self.writes['errors'].append(reason)
+            if status not in _FILE_SPECIFIC_WRITE_ERRORS:
+                self.writes['stop_uploads'] = True
+        bucket = conf[0] if conf else '?'
+        self.log.error(f"Database write failed ({n} points, bucket {bucket}): {reason}")
+
+    def _check_file_writes(self, tag: str, points_before: tuple) -> int:
+        """After the write api of a file was closed: were all points of the file written?
+
+        When closing, the write api waits at most 'max_close_wait' (default 5 min) for
+        batches that are still retrying, then drops them without a callback.
+        """
+        with self._write_lock:
+            sent = self.writes['points_sent'] - points_before[0]
+            ok = self.writes['points_ok'] - points_before[1]
+            failed = self.writes['points_failed'] - points_before[2]
+        unconfirmed = sent - ok - failed
+        self.log.debug(f"{tag} Database: {sent} points sent, {ok} written, {failed} failed"
+                       + (f", {unconfirmed} not confirmed" if unconfirmed else ""))
+        if unconfirmed > 0:
+            with self._write_lock:
+                self.writes['points_failed'] += unconfirmed
+                self.writes['stop_uploads'] = True
+            self.log.error(f"{tag} {unconfirmed} of {sent} points were not confirmed by the database "
+                           f"(writing was given up when closing the connection).")
+        return failed + max(unconfirmed, 0)
 
     def _skip_file(self, tag: str, reason: str) -> None:
         """Log a skipped file (console warning) and count it for the run summary"""
@@ -341,6 +507,8 @@ class DataFlow:
             details.append(f"{s['not_greenlit']} not in config")
         if s['rawfunc']:
             details.append(f"{s['rawfunc']} from rawfunc")
+        if s.get('points_failed'):
+            details.append(f"{s['points_failed']} points FAILED to write")
         self.log.info(f"{' ' * len(tag)} {config_filetype} | {s['rows']} rows {period} | {freqs} | "
                       f"{', '.join(details)}")
         for detected, expected in s['freq_mismatch']:
@@ -575,7 +743,10 @@ class DataFlow:
                         filestats['units_undefined'].add(f"{newvar['field']} ({newvar['raw_units']})")
 
                     if self.ingest:
-                        # Write to db
+                        # Write to db. Each row of var_df is one point (one line of line
+                        # protocol), counted to check later that all points were written.
+                        with self._write_lock:
+                            self.writes['points_sent'] += len(var_df)
                         write_api.write(newvar['db_bucket'],
                                         record=var_df,
                                         data_frame_measurement_name=newvar['measurement'],
@@ -1242,10 +1413,28 @@ class DataFlow:
         return Path(self.conf_dirs[_key]) / 'runs'
 
     def _setdirs(self):
-        """Set source dir (raw data) and output dir (results, logs)"""
+        """Set source dir (raw data) and output dir (results, logs)
+
+        Both are checked before the output folder is created, so that a run that
+        cannot work stops with an error (and a non-zero exit code) instead of
+        scanning nothing and reporting success.
+        """
         dir_out_runs = self._set_outdir()
-        dir_out_run = self._create_outdir_run(rootdir=dir_out_runs)
         dir_source = self._set_source_dir()
+
+        if os.name == 'posix':
+            for what, path in [('Source folder', dir_source), ('Output folder', dir_out_runs)]:
+                if _is_windows_path(path):
+                    raise RunError(f"{what} is a Windows path, which does not work on Linux: {path} "
+                                   f"(access '{self.access}'; on gl-calcs use access 'mount')")
+
+        # os.walk() yields nothing for a missing folder, without an error. This happens
+        # e.g. when the mount is not available (after a reboot) or the folder name has
+        # the wrong case (on Linux), or the year/month folder does not exist (yet).
+        if not dir_source.is_dir():
+            raise RunError(f"Source folder not found: {dir_source}")
+
+        dir_out_run = self._create_outdir_run(rootdir=dir_out_runs)
         return dir_out_run, dir_source
 
     def _set_dir_filegroups(self) -> Path:
@@ -1267,7 +1456,16 @@ class DataFlow:
         _path_file_dirs = self.dirconf / 'dirs.yaml'
         _path_file_dbconf = Path(f"{self.dirconf}_secret") / 'dbconf.yaml'
         # Read configs
+        # os.walk() in get_conf_filetypes yields nothing for a missing folder, without an
+        # error, so check the folder first (e.g. wrong case of the filegroup on Linux).
+        if _dir_filegroups is None:
+            raise RunError(f"Unknown datatype '{self.datatype}', must be 'raw' or 'processed'.")
+        if not _dir_filegroups.is_dir():
+            raise RunError(f"Folder with filetype configs not found: {_dir_filegroups} "
+                           f"(check site, datatype and filegroup, folder names are case-sensitive on Linux)")
         conf_filetypes = get_conf_filetypes(folder=_dir_filegroups)
+        if not conf_filetypes:
+            raise RunError(f"No filetype configs (*.yaml) in {_dir_filegroups}")
         conf_unitmapper = read_configfile(config_file=_path_file_unitmapper)
         conf_dirs = read_configfile(config_file=_path_file_dirs)
         conf_db = read_configfile(config_file=_path_file_dbconf)
@@ -1282,6 +1480,9 @@ class DataFlow:
     def _set_source_dir(self):
         """Set source dir"""
         dir_base = f"{self.datatype}_{self.access}"
+        for key in [dir_base] + ([self.site] if self.access != 'local' else []):
+            if key not in self.conf_dirs:
+                raise RunError(f"'{key}' is not defined in {self.dirconf / 'dirs.yaml'}")
 
         if self.access == 'local':
             dir_source = Path(self.conf_dirs[dir_base])
@@ -1338,8 +1539,11 @@ class DataFlow:
         _secs = time.perf_counter() - self.t_start
         _duration = f"{_secs:.1f} s" if _secs < 120 else f"{_secs / 60:.1f} min"
         _action = "uploaded" if self.ingest else "checked (dry run, not uploaded)"
+        n_files += st['files_failed'] + st['files_not_processed']
+        _problems = [f"{st[k]} {label}" for k, label in [('files_skipped', 'skipped'), ('files_failed', 'FAILED'),
+                                                          ('files_not_processed', 'not processed')] if st[k]]
         self.log.info(f"Done in {_duration}: {st['files_done']} of {n_files} files processed"
-                      + (f", {st['files_skipped']} skipped" if st['files_skipped'] else ""))
+                      + (f", {', '.join(_problems)}" if _problems else ""))
         if n_files:
             _vars = [f"{st['uploaded']} {_action}"]
             if st['empty']:
@@ -1357,7 +1561,25 @@ class DataFlow:
             _n = "1 file has" if st['freq_mismatch'] == 1 else f"{st['freq_mismatch']} files have"
             self.log.warning(f"{_n} a time resolution that differs from the filetype config "
                              f"(see 2-0_*.csv)")
+        if self.failed_files:
+            _n = "1 file" if len(self.failed_files) == 1 else f"{len(self.failed_files)} files"
+            self.log.error(f"{_n} failed (see 4-0_*_failed_files.csv and the log file):")
+            for filepath, error in self.failed_files[:10]:
+                self.log.error(f"  {Path(filepath).name}: {error}")
+            if len(self.failed_files) > 10:
+                self.log.error(f"  ... and {len(self.failed_files) - 10} more")
+        w = self.writes
+        if self.ingest and w['points_sent']:
+            self.log.info(f"  database: {w['points_ok']} of {w['points_sent']} points written"
+                          + (f", {w['points_failed']} FAILED" if w['points_failed'] else ""))
+        if w['points_failed']:
+            _b = "1 batch" if w['batches_failed'] == 1 else f"{w['batches_failed']} batches"
+            self.log.error(f"Database writes failed ({_b}), "
+                           f"first error: {w['errors'][0] if w['errors'] else 'points not confirmed'}")
         self.log.info(f"  reports and log: {self.dir_out_run}")
+        _meaning = {EXIT_OK: "ok", EXIT_PARTIAL: "finished with errors", EXIT_CANNOT_RUN: "run stopped"}
+        _line = f"Exit code {self.exit_code} ({_meaning.get(self.exit_code, '?')})"
+        self.log.info(_line) if self.exit_code == EXIT_OK else self.log.error(_line)
 
     # # PageBuilder: build HTML page
     # PageBuilderMeasurements(site=site,
@@ -1391,18 +1613,27 @@ class DataFlow:
 
 
 def main():
+    """CLI entry point, exits with EXIT_OK, EXIT_PARTIAL or EXIT_CANNOT_RUN"""
+    logger.prepare_console_streams()
     # CLI settings
     args = cli.get_args()
     args = cli.validate_args(args)
-    DataFlow(site=args.site,
-             datatype=args.datatype,
-             access=args.access,
-             filegroup=args.filegroup,
-             dirconf=args.dirconf,
-             year=args.year,
-             month=args.month,
-             filelimit=args.filelimit,
-             newestfiles=args.newestfiles)
+    try:
+        dataflow = DataFlow(site=args.site,
+                            datatype=args.datatype,
+                            access=args.access,
+                            filegroup=args.filegroup,
+                            dirconf=args.dirconf,
+                            year=args.year,
+                            month=args.month,
+                            filelimit=args.filelimit,
+                            newestfiles=args.newestfiles)
+    except RunError as e:
+        # Raised before the run log exists, so only on the console (stderr)
+        print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} ERROR: dataflow {args.site} {args.datatype} "
+              f"{args.filegroup} cannot run: {e}", file=sys.stderr)
+        sys.exit(EXIT_CANNOT_RUN)
+    sys.exit(dataflow.exit_code)
 
 
 if __name__ == '__main__':

@@ -162,6 +162,17 @@ whole job). Stages:
   uploaded variable. Counts for the per-file line and the summary are collected in
   `_loop_file_dataframes` (returns `filestats`) and `self.stats`. Do not use `print()`.
 
+- **Errors and exit codes** (`dataflow/main.py`): the CLI exits with `EXIT_OK` (0), `EXIT_CANNOT_RUN`
+  (1: `RunError` before the run starts, e.g. missing config/source folder or a Windows path from
+  `dirs.yaml` on Linux, or a crash) or `EXIT_PARTIAL` (2: files failed or database writes failed).
+  Folder checks happen in `_read_configs`/`_setdirs` *before* the output folder is created, because
+  `os.walk` silently yields nothing for a missing folder. Each file runs in `_process_file` inside a
+  try/except in `_varscanner`: a failing file is logged, listed in `4-0_*_failed_files.csv` and the
+  run continues. Database writes are tracked by the write-api callbacks (`_on_write_success/
+  _error/_retry`, background thread, guarded by `self._write_lock`) and compared per file with the
+  points sent (`_check_file_writes`); a write error other than HTTP 400/413/422 sets
+  `writes['stop_uploads']` and the remaining files are not processed.
+
 - **PageBuilder** (`dataflow/pagebuilder/`): Jinja2-based HTML report generation (filescanner/
   varscanner tables). Currently **not wired into the run** — the call sites in `main.py` are commented
   out.

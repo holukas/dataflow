@@ -25,6 +25,22 @@ class ConsoleFormatter(logging.Formatter):
         return super().format(record)
 
 
+def prepare_console_streams() -> None:
+    """Make stdout and stderr safe for cron (no terminal)
+
+    - line buffering: under cron stdout is a pipe or file and would be block-buffered,
+      so console lines and errors (stderr) would appear out of order in the cron log;
+    - UTF-8 with 'backslashreplace': characters such as 'deg C' or 'umol' with
+      non-ASCII signs from file headers can not raise encoding errors, also when the
+      locale of the cron environment is not UTF-8.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding='utf-8', errors='backslashreplace', line_buffering=True)
+        except (AttributeError, ValueError):
+            pass  # Not a regular text stream (e.g. replaced by an IDE or a test runner)
+
+
 def setup_logger(run_id: str, dir_out_run: Path, name: str):
     logfile_name = f"0-0_{run_id}.log"
     logfile_path = dir_out_run / logfile_name

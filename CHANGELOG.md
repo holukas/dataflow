@@ -27,6 +27,44 @@ EddyPro files). The console now shows only what is needed to follow a run, the l
 - Removed `dataflow.common.logblocks` (blank lines and spacer lines).
 - No change to what is uploaded and no change to the CSV reports (`1-*`, `2-*`, `3-*`).
 
+### Failures are now visible: errors per file, failed database writes, exit codes
+
+Before, a run on gl-calcs could fail without anybody noticing: a missing folder gave an empty run,
+one bad file stopped the run, failed database writes only went to stderr, and the exit code was
+always 0 (in `dataflow.main`, `dataflow.common.logger`, `dataflow.local_run.calls`).
+
+- **Exit codes** of the `dataflow` CLI, so cron and scripts can check a run: `0` all files processed
+  (skipped files, e.g. 0 bytes, are not errors), `1` the run could not start or crashed, `2` the
+  run finished but files failed or database writes failed. The last console line shows the exit
+  code. `run_dataflow()` (local runs) returns the same code.
+  ([#26](https://github.com/holukas/dataflow/issues/26))
+- **Missing folders stop the run** with exit code 1 and a clear message, before an output folder is
+  created ([#15](https://github.com/holukas/dataflow/issues/15)): missing folder with filetype
+  configs or no `*.yaml` in it, missing source folder (e.g. mount not available after a reboot,
+  wrong case of a folder name on Linux, year/month folder that does not exist yet), site or base
+  folder not defined in `dirs.yaml`, and on Linux a Windows path from `dirs.yaml` (`F:\...`,
+  `\\server\...`), which would otherwise be read as a relative folder below the working directory of
+  cron. A source folder that exists but contains no matching files is still only a warning (exit
+  code 0).
+- **One bad file no longer stops the run** ([#12](https://github.com/holukas/dataflow/issues/12)):
+  an error while reading, formatting or uploading a file is logged (console: one line; log file:
+  the full traceback), the file is skipped and the run continues with the next file. Failed files
+  are listed in the summary and in the new report `4-0_<run_id>_failed_files.csv` (only written if
+  files failed). The reports `2-0_*` and `3-*` are now also written when the run stops early.
+  Variables of a failed file that were written before the error stay in the database.
+- **Failed database writes are reported** ([#13](https://github.com/holukas/dataflow/issues/13)):
+  the write api now has success, error and retry callbacks. Failed batches are shown on the console
+  and counted; the summary shows how many points were written and how many failed. Points that the
+  write api dropped when closing (after `max_close_wait`) are counted as failed. Messages of the
+  `influxdb_client` package go to the run log file instead of stderr.
+- **Uploads stop when the database cannot be reached** or rejects all writes (no connection, wrong
+  token, missing bucket, server error): the remaining files are not processed (listed as "not
+  processed", exit code 2). Before, each file waited minutes for retries. Write errors that concern
+  only the data of one file (HTTP 400, 413, 422, e.g. a field type conflict) do not stop the run.
+- **Console output for cron** ([#26](https://github.com/holukas/dataflow/issues/26)): stdout and
+  stderr are line-buffered and UTF-8 with `backslashreplace`, so lines appear in the right order in
+  cron log files and non-ASCII characters cannot cause encoding errors.
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -36,13 +74,11 @@ fixed.
 
 High:
 
-- [#12](https://github.com/holukas/dataflow/issues/12) One bad file stops the whole run (*quick*)
-- [#13](https://github.com/holukas/dataflow/issues/13) Failed InfluxDB writes are not reported in
-  the run log (*quick*)
+- [#12](https://github.com/holukas/dataflow/issues/12) (rest) The `ValueError` retry in
+  `FileTypeReader._readfile` replaces the configured `data_skiprows`; `_build_timestamp` has no
+  `errors='coerce'` (such files now fail alone instead of stopping the run)
 - [#14](https://github.com/holukas/dataflow/issues/14) Unstable tag values (`freq`, `units`) create
   duplicate series instead of overwriting
-- [#15](https://github.com/holukas/dataflow/issues/15) Missing, unmounted or wrongly cased folders
-  give an empty run with exit code 0 (*quick*)
 - [#16](https://github.com/holukas/dataflow/issues/16) Production (pipx) does not install the
   library versions tested with `uv.lock` (*quick*)
 
@@ -65,8 +101,6 @@ Medium:
 - [#24](https://github.com/holukas/dataflow/issues/24) Config keys are read without defaults
 - [#25](https://github.com/holukas/dataflow/issues/25) Unreadable folders are skipped without notice
   (*quick*)
-- [#26](https://github.com/holukas/dataflow/issues/26) Cron: buffered or unencodable console output,
-  exit code 0 on partial failure (*quick*)
 - Speed: [#38](https://github.com/holukas/dataflow/issues/38) `.loc` with duplicate timestamps
   multiplies rows (*quick*), [#39](https://github.com/holukas/dataflow/issues/39) line-protocol
   serialization, [#40](https://github.com/holukas/dataflow/issues/40) one `write_api` per run
