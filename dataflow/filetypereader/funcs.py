@@ -31,7 +31,7 @@ def get_conf_filetypes(folder: Path, ext: str = 'yaml') -> dict:
     for root, dirs, files in os.walk(folder):
         dirs.sort()  # In-place, makes os.walk visit subfolders in sorted order
         for f in sorted(files):
-            if fnmatch.fnmatch(f, f'*.{ext}'):
+            if fnmatch.fnmatchcase(f, f'*.{ext}'):  # Case-sensitive, also on Windows (like on gl-calcs)
                 _filepath = Path(root) / f
                 _dict = read_configfile(config_file=_filepath)
                 _key = list(_dict.keys())[0]

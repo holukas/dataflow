@@ -28,12 +28,20 @@ class FileScanner:
         '-ALTERNATING-'
     ]
 
-    ignored_extensions = [
+    # Files with these extensions are skipped. Lowercase, compared with the lowercase
+    # extension of the file, so '.PNG' and '.png' are both skipped (on Windows and Linux).
+    ignored_extensions = {
         '.png', '.dll', '.log', '.exe', '.metadata', '.eddypro',
-        '.settings', '.settingsOld', '.jpg', '.JPG', '.jpeg', '.JPEG',
-        '.gif', '.gz'
-    ]
+        '.settings', '.settingsold', '.jpg', '.jpeg', '.gif'
+    }
 
+    # Files with these extensions are skipped, unless their name matches (ignoring case)
+    # the 'filetype_id' of a filetype, e.g. 'CH-DAV_CR1000_T1_35m_*.csv.gz' of filetypes
+    # with 'filetype_gzip: true'. Other '.gz' files (e.g. compressed EddyPro raw data
+    # archives) are not listed as files without filetype.
+    ignored_extensions_without_filetype = {'.gz'}
+
+    # Files with names that match these patterns are skipped (case-sensitive)
     ignored_strings = [
         '*binned*', 'stats_agg_BICO-*'
     ]
@@ -69,6 +77,13 @@ class FileScanner:
         # Counts for the run summary
         self.n_ignored = 0  # Files skipped because of ignored_extensions or ignored_strings
         self.n_found = 0  # Files found before 'newestfiles' was applied
+        self.unreadable = []  # (path, error) for folders and files that could not be read
+
+        # All filetype_id patterns, to check '.gz' files (see ignored_extensions_without_filetype)
+        self._all_filetype_ids = []
+        for filetypeconf in self.conf_filetypes.values():
+            _ids = filetypeconf['filetype_id']
+            self._all_filetype_ids += _ids if isinstance(_ids, list) else _ids.split()
 
         self.filescanner_df = self._init_df()
 
@@ -101,10 +116,12 @@ class FileScanner:
             if not isinstance(filetypeconf['filetype_id'], list):
                 filetypeconf['filetype_id'] = filetypeconf['filetype_id'].split()  # Converts to list w/ one element
 
-            # Check if filename matches with one of the search patterns
+            # Check if filename matches with one of the search patterns. Case-sensitive on
+            # Windows and Linux: fnmatch.fnmatch() ignores case on Windows only, so a file
+            # 'X.DAT' would match the pattern '*.dat' on Windows, but not on gl-calcs.
             fnmatch_success = False
             for filetype_id in filetypeconf['filetype_id']:
-                if fnmatch.fnmatch(newfile['filename'], filetype_id):
+                if fnmatch.fnmatchcase(newfile['filename'], filetype_id):
                     filetypeconf['filetype_id'] = filetype_id
                     fnmatch_success = True
                     break
@@ -217,43 +234,65 @@ class FileScanner:
         # # -not-defined-.
         # filedate = '-not-defined-' if filetype == '-not-defined-' else filedate
 
+    def _is_ignored(self, filename: str) -> bool:
+        """Check if a file is skipped because of its extension or name"""
+        suffix = Path(filename).suffix.lower()
+        if suffix in self.ignored_extensions:
+            return True
+        # Case is ignored here, so that e.g. 'X.CSV.GZ' (pattern '*.csv.gz') is not skipped
+        # but listed as a file without filetype in report 1-2
+        if suffix in self.ignored_extensions_without_filetype \
+                and not any(fnmatch.fnmatchcase(filename.lower(), _id.lower()) for _id in self._all_filetype_ids):
+            return True
+        return any(fnmatch.fnmatchcase(filename, pattern) for pattern in self.ignored_strings)
+
+    def _on_walk_error(self, error: OSError) -> None:
+        """Called by os.walk() for a folder it cannot list (e.g. no permission for the cron user)"""
+        self._add_unreadable(path=error.filename, error=error)
+
+    def _add_unreadable(self, path, error: OSError) -> None:
+        """Remember a folder or file that could not be read, the run ends with exit code 2"""
+        _error = f"{type(error).__name__}: {error.strerror or error}"
+        self.unreadable.append((str(path), _error))
+        if len(self.unreadable) <= 10:
+            self.logger.warning(f"Cannot read {path}, not scanned ({_error})")
+        else:
+            self.logger.debug(f"Cannot read {path}, not scanned ({_error})")
+
     def run(self):
         filenum = 0
-        ignored_files = []
 
-        for root, dirs, files in os.walk(str(self.dir_src)):
+        # The order of os.walk() depends on the file system (e.g. NTFS on Windows, CIFS or
+        # NFS on gl-calcs). Folders and files are sorted, so that 'filelimit' and files with
+        # the same modification time select the same files on Windows and Linux.
+        for root, dirs, files in os.walk(str(self.dir_src), onerror=self._on_walk_error):
+            dirs.sort()  # In-place, makes os.walk visit subfolders in sorted order
             root = Path(root)
 
-            for filename in files:
+            for filename in sorted(files):
 
-                ignore = False
-
-                # Ignore certain extensions
-                if Path(filename).suffix in self.ignored_extensions:
-                    ignore = True
-
-                # Ignore files that contain certain strings
-                for ignored_string in self.ignored_strings:
-                    if fnmatch.fnmatch(filename, ignored_string):
-                        ignore = True
-
-                if ignore:
+                if self._is_ignored(filename=filename):
                     self.n_ignored += 1
                     continue
 
-                filenum += 1
-
-                if self.filelimit:
-                    if filenum > self.filelimit:
-                        break
+                if self.filelimit and filenum >= self.filelimit:
+                    break
 
                 newfile = dict(site=self.site,
                                filegroup=self.filegroup,
                                filename=filename,
                                filepath=root / filename)
 
-                newfile['filesize'] = newfile['filepath'].stat().st_size
-                newfile['filemtime'] = self._mtime(filepath=newfile['filepath'])
+                try:
+                    _stat = newfile['filepath'].stat()
+                except OSError as e:
+                    # E.g. a broken link or no permission
+                    self._add_unreadable(path=newfile['filepath'], error=e)
+                    continue
+
+                filenum += 1
+                newfile['filesize'] = _stat.st_size
+                newfile['filemtime'] = self._mtime(st_mtime=_stat.st_mtime)
                 # Path(newfile['filepath']).stat().st_mtime
                 # Path(newfile['filepath']).stat().st_ctime
 
@@ -291,24 +330,31 @@ class FileScanner:
         # Keep newest files
         if self.newestfiles > 0:
             # Changed in v0.9.0: 10 newest files detected by modification time instead of filedate
-            self.filescanner_df \
-                = self.filescanner_df.sort_values(by='filemtime', axis=0, inplace=False, ascending=False)
+            # Files with the same modification time (common after copying many files) are
+            # sorted by name and path, so the same files are kept on Windows and Linux.
+            self.filescanner_df = self.filescanner_df.sort_values(
+                by=['filemtime', 'filename', 'filepath'], ascending=[False, True, True],
+                kind='stable', key=self._sort_key)
             # self.filescanner_df \
             #     = self.filescanner_df.sort_values(by='filedate', axis=0, inplace=False, ascending=False)
             self.filescanner_df = self.filescanner_df.head(self.newestfiles)
             self.logger.debug(f"Keeping the {self.newestfiles} newest of {self.n_found} files "
                               f"(by file modification time, all files count, also files without filetype).")
 
-        # Sort
-        _sortby = 'filename'
-        self.filescanner_df = self.filescanner_df.sort_values(by=_sortby, axis=0, inplace=False)
+        # Sort by filename, files with the same name in different folders by path
+        self.filescanner_df = self.filescanner_df.sort_values(
+            by=['filename', 'filepath'], kind='stable', key=self._sort_key)
+
+    @staticmethod
+    def _sort_key(col: pd.Series) -> pd.Series:
+        """Sort as text, paths with '/' as separator, so that the order is the same on Windows and Linux"""
+        return col.astype(str).str.replace('\\', '/', regex=False)
 
         # Reset index, starting at 1
         # self.filescanner_df=self.filescanner_df.reset_index(drop=True)
         self.filescanner_df.index = arange(1, len(self.filescanner_df) + 1)
 
-    def _mtime(self, filepath) -> str:
+    @staticmethod
+    def _mtime(st_mtime: float) -> str:
         """File modification time"""
-        statinfo = os.stat(filepath)
-        file_modified = statinfo.st_mtime
-        return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(file_modified))
+        return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(st_mtime))

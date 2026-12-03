@@ -118,8 +118,22 @@ whole job). Stages:
    `config_filetype` by matching filename pattern AND parseable filedate AND the filetype's valid
    date range. Files with no match get `-not-defined-`. Applies `filelimit`/`newestfiles`
    (newest determined by file **mtime** since v0.9.0). Writes several CSV reports to the run output
-   dir (`1-0_*` all files, `1-1_*` files with a filetype, `1-2_*` undefined, `1-3_*` ignored).
+   dir (`1-0_*` all files, `1-1_*` files with a filetype, `1-2_*` undefined, `1-3_*` ignored,
+   `1-4_*` folders/files that could not be read, only if there are any).
    The destination DB bucket is `<site>_<datatype>` (or `a` for test uploads).
+   Rules that keep Windows (dev) and gl-calcs (prod) runs the same:
+   - Filename patterns (`filetype_id`, `ignored_strings`, `*.yaml` configs) use
+     `fnmatch.fnmatchcase`, i.e. **case-sensitive on both systems** (`fnmatch.fnmatch` ignores case
+     on Windows only). `ignored_extensions` are compared lowercase.
+   - Folders and files are walked in **sorted order** (`dirs.sort()` in place, `sorted(files)`), and
+     `newestfiles` breaks mtime ties by filename and path (stable sort), because `os.walk` order
+     depends on the file system.
+   - `.gz` files are skipped unless their name matches a `filetype_id` (gzip filetypes,
+     `filetype_gzip: true`).
+   - Files with the same name in different folders are all processed (deduped by full path in
+     `DataFlow._filescanner`, with a warning).
+   - Folders `os.walk` cannot list (`onerror`) and files that cannot be `stat`ed are logged as
+     warnings, collected in `FileScanner.unreadable` and end the run with exit code 2.
 
 3. **VarScanner** (`DataFlow._varscanner`) — for each matched file: read it via `FileTypeReader`,
    format/clean it, then loop over its columns building one tagged DataFrame per variable and
@@ -176,7 +190,8 @@ whole job). Stages:
 
 - **Errors and exit codes** (`dataflow/main.py`): the CLI exits with `EXIT_OK` (0), `EXIT_CANNOT_RUN`
   (1: `RunError` before the run starts, e.g. missing config/source folder or a Windows path from
-  `dirs.yaml` on Linux, or a crash) or `EXIT_PARTIAL` (2: files failed or database writes failed).
+  `dirs.yaml` on Linux, or a crash) or `EXIT_PARTIAL` (2: files failed, database writes failed, or
+  folders/files in the source folder could not be read).
   Folder checks happen in `_read_configs`/`_setdirs` *before* the output folder is created, because
   `os.walk` silently yields nothing for a missing folder. Each file runs in `_process_file` inside a
   try/except in `_varscanner`: a failing file is logged, listed in `4-0_*_failed_files.csv` and the
