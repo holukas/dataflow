@@ -13,6 +13,10 @@ from pathlib import Path
 import pandas as pd
 from numpy import arange
 
+# Folder names that give the filedate for 'filetype_dateparser: get_from_filepath', '.../YYYY/MM/file'
+PATTERN_MONTH = re.compile('^(0[1-9]|1[012])$')
+PATTERN_YEAR = re.compile('^(19[0-9][0-9]|20[0-9][0-9])$')
+
 
 class FileScanner:
     """
@@ -20,6 +24,13 @@ class FileScanner:
     """
 
     class_id = "[FILESCANNER]"
+
+    # Columns of the results (reports 1-0 to 1-3), in this order
+    columns = ['filename', 'site', 'filegroup',
+               'config_filetype', 'filedate', 'filepath', 'filesize',
+               'db_bucket', 'filemtime',
+               'id',
+               'data_version', 'special_format']
 
     # Filename identifiers of special formats
     special_formats = [
@@ -78,149 +89,135 @@ class FileScanner:
         self.n_found = 0  # Files found before 'newestfiles' was applied
         self.unreadable = []  # (path, error) for folders and files that could not be read
 
-        # All filetype_id patterns, to check '.gz' files (see ignored_extensions_without_filetype)
-        self._all_filetype_ids = []
-        for filetypeconf in self.conf_filetypes.values():
-            _ids = filetypeconf['filetype_id']
-            self._all_filetype_ids += _ids if isinstance(_ids, list) else _ids.split()
+        # Filetypes in the order they are checked, with 'filetype_id' and 'filetype_dateparser'
+        # as lists. Done once here instead of for every file and filetype.
+        self._filetypes = [(filetype, self._as_list_of_ids(filetypeconf['filetype_id']),
+                            self._as_list(filetypeconf['filetype_dateparser']), filetypeconf)
+                           for filetype, filetypeconf in self.conf_filetypes.items()]
 
-        self.filescanner_df = self._init_df()
+        # All filetype_id patterns in lowercase, to check '.gz' files (see ignored_extensions_without_filetype)
+        self._all_filetype_ids_lower = [_id.lower() for _, ids, _, _ in self._filetypes for _id in ids]
 
-    def _init_df(self) -> pd.DataFrame:
-        return pd.DataFrame(columns=['filename', 'site', 'filegroup',
-                                     'config_filetype', 'filedate', 'filepath', 'filesize',
-                                     'db_bucket', 'filemtime',
-                                     'id',
-                                     'data_version', 'special_format'])
+        self.filescanner_df = pd.DataFrame(columns=self.columns, dtype=object)  # Filled by run()
+
+    @staticmethod
+    def _as_list_of_ids(filetype_id) -> list:
+        """'filetype_id' is one pattern or a list of patterns"""
+        return filetype_id if isinstance(filetype_id, list) else filetype_id.split()
+
+    @staticmethod
+    def _as_list(dateparser) -> list:
+        """'filetype_dateparser' is one format (or false, or 'get_from_filepath') or a list"""
+        return dateparser if isinstance(dateparser, list) else [dateparser]
+
+    def _build_df(self, rows: list) -> pd.DataFrame:
+        """Results table from the found files, all columns with dtype object, keys missing in a row are NaN"""
+        return pd.DataFrame(rows, columns=self.columns, dtype=object)
 
     def get_results(self) -> pd.DataFrame:
         return self.filescanner_df
 
-    def _detect_filetype(self, newfile) -> dict:
-        """Assign filetype to found file"""
+    def _detect_filetype(self, newfile: dict, mtime: dt.datetime) -> dict:
+        """Assign filetype to found file
+
+        The first filetype (in the order of conf_filetypes) whose 'filetype_id' matches the
+        filename, whose 'filetype_dateparser' gives a filedate and whose valid date range
+        contains this filedate is used. *mtime* is the filedate of filetypes with
+        'filetype_dateparser: false'.
+        """
         newfile['filedate'] = newfile['config_filetype'] = \
             newfile['db_bucket'] = newfile['id'] = '-not-defined-'
 
-        # Loop through all available filetypes
-        for filetype in self.conf_filetypes.keys():
-            filetypeconf = self.conf_filetypes[filetype].copy()
-
-            # Assing filetype:
-            # File must match filetype_id (e.g. "meteo*.a*"), filedate format (e.g. "meteo%Y%m%d%H.a%M")
-            # and must fall within the defined filetype date range.
-
-            # Check id: check if current file matches filetype_id
-            # Needs to be list
-            # Multiple ids can be defined in a list
-            if not isinstance(filetypeconf['filetype_id'], list):
-                filetypeconf['filetype_id'] = filetypeconf['filetype_id'].split()  # Converts to list w/ one element
+        for filetype, filetype_ids, dateparsers, filetypeconf in self._filetypes:
 
             # Check if filename matches with one of the search patterns. Case-sensitive on
             # Windows and Linux: fnmatch.fnmatch() ignores case on Windows only, so a file
             # 'X.DAT' would match the pattern '*.dat' on Windows, but not on gl-calcs.
-            fnmatch_success = False
-            for filetype_id in filetypeconf['filetype_id']:
-                if fnmatch.fnmatchcase(newfile['filename'], filetype_id):
-                    filetypeconf['filetype_id'] = filetype_id
-                    fnmatch_success = True
+            matched_id = next((_id for _id in filetype_ids
+                               if fnmatch.fnmatchcase(newfile['filename'], _id)), None)
+            if matched_id is None:
+                continue
+
+            # Check: Level-0 fluxes must be in a subfolder that is named 'Level-0',
+            # otherwise continue with next filetype. Basically, this allows Level-0
+            # flux data to be uploaded.
+            if filetypeconf['filegroup'] == '20_ec_fluxes' \
+                    and filetypeconf['data_version'] == 'eddypro_level-0' \
+                    and not 'Level-0' in str(newfile['filepath'].parent):
+                continue
+
+            filedate = self._parse_filedate(newfile=newfile, dateparsers=dateparsers, mtime=mtime)
+
+            # Continue with next filetype if no filedate could be parsed
+            if not filedate:
+                continue
+
+            # Check date: file must be within defined date range for this filetype
+            if filetypeconf['filetype_valid_from'] <= filedate <= filetypeconf['filetype_valid_to']:
+                # File passed all checks
+                newfile['filedate'] = filedate
+                newfile['config_filetype'] = filetype
+                newfile['db_bucket'] = self.db_bucket
+                newfile['id'] = matched_id
+                newfile['data_version'] = filetypeconf['data_version']
+                newfile['special_format'] = self._detect_special_format(filetype=filetype)
+                return newfile
+
+        return newfile
+
+    @staticmethod
+    def _parse_filedate(newfile: dict, dateparsers: list, mtime: dt.datetime):
+        """Filedate from the filename, the folder names or the file modification time
+
+        Several formats can be given, the first one that works is used. Returns None if
+        no format works.
+        """
+        filedate = None
+        for dateparser in dateparsers:
+            if not dateparser:
+                # 'filetype_dateparser: false': the datetime is not given in the filename
+                # (e.g. EddyPro full output files), the file modification time is used instead.
+                # No break, a format later in the list can still give the filedate.
+                filedate = mtime
+
+            elif dateparser == 'get_from_filepath':
+                # The filedate is given by the folders '.../YYYY/MM/file'
+                parents = newfile['filepath'].parents
+                if len(parents) < 2:
+                    continue
+                maybe_month = parents[0].name
+                maybe_year = parents[1].name
+                if PATTERN_MONTH.match(maybe_month) and PATTERN_YEAR.match(maybe_year):
+                    filedate = dt.datetime(int(maybe_year), int(maybe_month), 1, 0, 0)
                     break
 
-            # Continue if match was found
-            if fnmatch_success:
-
-                # Check: Level-0 fluxes must be in a subfolder that is named 'Level-0',
-                # otherwise continue with next file. Basically, this allows Level-0
-                # flux data to be uploaded.
-                if filetypeconf['filegroup'] == '20_ec_fluxes' \
-                        and filetypeconf['data_version'] == 'eddypro_level-0' \
-                        and not 'Level-0' in str(newfile['filepath'].parent):
+            else:
+                try:
+                    # Parse the filename for filedate, based on the length of the provided
+                    # dateparser string. Necessary to account for incremental numbers
+                    # at the end of the filename. This way only part of the filename
+                    # is used to check for filedate. Necessary b/c strptime does not
+                    # seem to accept wildcards to ignore e.g. the end of the filename
+                    # during parsing.
+                    #   Example setting where filename is parsed only partly:
+                    #       DAV11-RAW 'Davos10Min-%Y%m%d-'
+                    #       (ideally this could be parsed with 'Davos10Min-%Y%m%d-*.dat',
+                    #       but this is not possible b/c wildcard cannot be used)
+                    #   Example where filename is parsed in full, including file extension:
+                    #       'CH-DAV_iDL_H1_0_1_TBL1_%Y_%m_%d_%H%M.dat'
+                    length = len(dateparser) + 1
+                    filedate = dt.datetime.strptime(newfile['filename'][0:length + 1], dateparser)
+                    break
+                except ValueError:
                     continue
+        return filedate
 
-                # If a 'filetype_parser' is given, try to parse datetime from filename
-                # Multiple formats can be defined in a list
-                # If only one format is given, it will be converted to a list with a
-                # single element.
-                if not isinstance(filetypeconf['filetype_dateparser'], list):
-                    filetypeconf['filetype_dateparser'] = [filetypeconf['filetype_dateparser']]
-
-                # Check if file conforms to one of the defined filedate formats
-                # Check if filedate can be parsed with one of the patterns
-                filedate = None
-                for dateparser in filetypeconf['filetype_dateparser']:
-                    if dateparser:
-
-                        if dateparser != 'get_from_filepath':
-                            try:
-                                # Parse the filename for filedate, based on the length of the provided
-                                # dateparser string. Necessary to account for incremental numbers
-                                # at the end of the filename. This way only part of the filename
-                                # is used to check for filedate. Necessary b/c strptime does not
-                                # seem to accept wildcards to ignore e.g. the end of the filename
-                                # during parsing.
-                                #   Example setting where filename is parsed only partly:
-                                #       DAV11-RAW 'Davos10Min-%Y%m%d-'
-                                #       (ideally this could be parsed with 'Davos10Min-%Y%m%d-*.dat',
-                                #       but this is not possible b/c wildcard cannot be used)
-                                #   Example where filename is parsed in full, including file extension:
-                                #       'CH-DAV_iDL_H1_0_1_TBL1_%Y_%m_%d_%H%M.dat'
-                                length = len(dateparser) + 1
-                                filedate = dt.datetime.strptime(newfile['filename'][0:length + 1], dateparser)
-                                break
-                            except ValueError:
-                                continue
-
-                        elif dateparser == 'get_from_filepath':
-                            # Check if the filepath gives an indication of the filedate, '.../YYYY/MM/file'
-                            parents = newfile['filepath'].parents
-                            if len(parents) < 2:
-                                continue
-                            # Check if the parent folder could be a month 01-12
-                            maybe_month = parents[0].name
-                            pattern_months = '^(0[1-9]|1[012])$'
-                            result_month = re.match(pattern_months, maybe_month)
-
-                            # Check if the parent folder of the parent folder could be a year 1900-2099
-                            maybe_year = parents[1].name
-                            pattern_years = '^(19[0-9][0-9]|20[0-9][0-9])$'
-                            result_year = re.match(pattern_years, maybe_year)
-
-                            if result_month and result_year:
-                                filedate = dt.datetime(int(maybe_year), int(maybe_month), 1, 0, 0)
-                                break
-
-                    elif not dateparser:
-                        # No *dateparser* means that in the filetype settings the setting *filetype_dateparser*
-                        # was set to *false*.
-                        # In case the datetime is not parsed directly from the filename (e.g. for
-                        # EddyPro full output files), the file modification datetime is used instead.
-                        filedate = dt.datetime.strptime(newfile['filemtime'], '%Y-%m-%d %H:%M:%S')
-
-                # Continue with next filetype if no filedate could be parsed
-                if not filedate:
-                    continue
-
-                # Check date: file must be within defined date range for this filetype
-                if (filedate >= filetypeconf['filetype_valid_from']) \
-                        & (filedate <= filetypeconf['filetype_valid_to']):
-                    # If True, file passed all checks and info is filled into dict
-                    newfile['filedate'] = filedate
-                    newfile['config_filetype'] = filetype
-                    newfile['db_bucket'] = self.db_bucket
-                    newfile['id'] = filetypeconf['filetype_id']
-                    newfile['data_version'] = filetypeconf['data_version']
-                    newfile = self._detect_special_format(newfile=newfile)
-                    return newfile
-
-        return newfile
-
-    def _detect_special_format(self, newfile):
+    def _detect_special_format(self, filetype: str):
         """Special format (e.g. '-ICOSSEQ-') given in the name of the filetype, or False"""
-        newfile['special_format'] = False
         for sf in self.special_formats:
-            if sf in newfile['config_filetype']:
-                newfile['special_format'] = sf
-                break
-        return newfile
+            if sf in filetype:
+                return sf
+        return False
 
     def _is_ignored(self, filename: str) -> bool:
         """Check if a file is skipped because of its extension or name"""
@@ -229,14 +226,49 @@ class FileScanner:
             return True
         # Case is ignored here, so that e.g. 'X.CSV.GZ' (pattern '*.csv.gz') is not skipped
         # but listed as a file without filetype in report 1-2
-        if suffix in self.ignored_extensions_without_filetype \
-                and not any(fnmatch.fnmatchcase(filename.lower(), _id.lower()) for _id in self._all_filetype_ids):
-            return True
+        if suffix in self.ignored_extensions_without_filetype:
+            filename_lower = filename.lower()
+            if not any(fnmatch.fnmatchcase(filename_lower, _id) for _id in self._all_filetype_ids_lower):
+                return True
         return any(fnmatch.fnmatchcase(filename, pattern) for pattern in self.ignored_strings)
 
-    def _on_walk_error(self, error: OSError) -> None:
-        """Called by os.walk() for a folder it cannot list (e.g. no permission for the cron user)"""
-        self._add_unreadable(path=error.filename, error=error)
+    def _walk(self, folder: str):
+        """Yield (folder, files) for a folder and all its subfolders, like os.walk(), sorted
+
+        The order of os.walk() depends on the file system (e.g. NTFS on Windows, CIFS or
+        NFS on gl-calcs). Folders and files are sorted by name, so that 'filelimit' and
+        files with the same modification time select the same files on Windows and Linux.
+        Files are os.DirEntry objects: on Windows, DirEntry.stat() needs no extra call to
+        the file system (one less network round trip per file on a network share), on
+        Linux it is one stat call, the same as Path.stat(). Links to folders are not
+        followed (same as os.walk()). A folder that cannot be listed is remembered in
+        self.unreadable.
+        """
+        try:
+            with os.scandir(folder) as it:
+                entries = list(it)
+        except OSError as e:
+            # E.g. no permission for the cron user
+            self._add_unreadable(path=folder, error=e)
+            return
+
+        dirs, files = [], []
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                is_dir = False
+            (dirs if is_dir else files).append(entry)
+
+        yield folder, sorted(files, key=lambda e: e.name)
+
+        for entry in sorted(dirs, key=lambda e: e.name):
+            try:
+                is_symlink = entry.is_symlink()
+            except OSError:
+                is_symlink = False
+            if not is_symlink:
+                yield from self._walk(os.path.join(folder, entry.name))
 
     def _add_unreadable(self, path, error: OSError) -> None:
         """Remember a folder or file that could not be read, the run ends with exit code 2"""
@@ -247,56 +279,54 @@ class FileScanner:
         else:
             self.logger.debug(f"Cannot read {path}, not scanned ({_error})")
 
-    def run(self):
-        filenum = 0
+    def _scan(self) -> list:
+        """Walk the source folder, return one dict per found file (not ignored, readable)
 
-        # The order of os.walk() depends on the file system (e.g. NTFS on Windows, CIFS or
-        # NFS on gl-calcs). Folders and files are sorted, so that 'filelimit' and files with
-        # the same modification time select the same files on Windows and Linux.
-        for root, dirs, files in os.walk(str(self.dir_src), onerror=self._on_walk_error):
-            dirs.sort()  # In-place, makes os.walk visit subfolders in sorted order
+        With 'filelimit', the walk stops when that many files were found.
+        """
+        rows = []
+        for root, files in self._walk(str(self.dir_src)):
             root = Path(root)
-
-            for filename in sorted(files):
+            for entry in files:
+                filename = entry.name
 
                 if self._is_ignored(filename=filename):
                     self.n_ignored += 1
                     continue
 
-                if self.filelimit and filenum >= self.filelimit:
-                    break
+                filepath = root / filename
+                try:
+                    _stat = entry.stat()
+                except OSError as e:
+                    # E.g. a broken link or no permission
+                    self._add_unreadable(path=filepath, error=e)
+                    continue
 
                 newfile = dict(site=self.site,
                                filegroup=self.filegroup,
                                filename=filename,
-                               filepath=root / filename)
-
-                try:
-                    _stat = newfile['filepath'].stat()
-                except OSError as e:
-                    # E.g. a broken link or no permission
-                    self._add_unreadable(path=newfile['filepath'], error=e)
-                    continue
-
-                filenum += 1
-                newfile['filesize'] = _stat.st_size
-                newfile['filemtime'] = self._mtime(st_mtime=_stat.st_mtime)
-
-                newfile = self._detect_filetype(newfile=newfile)
-                self.logger.debug(f"Found file #{filenum}: {newfile['filepath']}  "
+                               filepath=filepath,
+                               filesize=_stat.st_size,
+                               filemtime=self._mtime(st_mtime=_stat.st_mtime))
+                mtime = dt.datetime.strptime(newfile['filemtime'], '%Y-%m-%d %H:%M:%S')
+                newfile = self._detect_filetype(newfile=newfile, mtime=mtime)
+                rows.append(newfile)
+                self.logger.debug(f"Found file #{len(rows)}: {newfile['filepath']}  "
                                   f"(size {newfile['filesize']} B, mtime {newfile['filemtime']})  "
                                   f"-> {newfile['config_filetype']}")
 
-                # Check if filescanner df was initialized correctly
-                # All keys available for the new file must also be present in the filescanner df
-                available_keys = self.filescanner_df.columns.to_list()
-                required_keys = list(newfile.keys())
-                res = all(ele in available_keys for ele in required_keys)
-                if not res:
-                    raise Warning("Not all required keys were found in filescanner dataframe.")
+                if self.filelimit and len(rows) >= self.filelimit:
+                    return rows
+        return rows
 
-                for key in newfile.keys():
-                    self.filescanner_df.loc[filenum, key] = newfile[key]
+    def run(self):
+        rows = self._scan()
+
+        # All keys of the found files must be columns of the results table (checked once)
+        unknown_keys = set().union(*rows) - set(self.columns)
+        if unknown_keys:
+            raise Warning(f"Not all required keys were found in filescanner dataframe: {sorted(unknown_keys)}")
+        self.filescanner_df = self._build_df(rows=rows)
 
         self.n_found = len(self.filescanner_df)
         self.logger.debug(f"Found {self.n_found} files in {self.dir_src} "
