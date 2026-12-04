@@ -27,6 +27,11 @@ SECTIONS = [
          text="One dataflow run per filegroup and year. 'report' opens the page of the job, with its log "
               "and all its reports (also 'All variables, per file').",
          copy=['run_folder', 'error'], empty="No jobs.", problem=('exit_code', ['0'])),
+    dict(prefix='0-3', id='deleted', group='check', title='Deleted before the upload (--replace)',
+         needs_read=False, optional=True,
+         text="Data deleted in the database before the upload: per job its bucket, the tags site and filegroup, "
+              "and its year (or month) in UTC. 'not run' or 'FAILED': no file was uploaded.",
+         copy=['predicate'], empty="Nothing deleted.", problem=('status', ['deleted'])),
     dict(prefix='1-2', id='no-filetype', group='check', title='Files without filetype', needs_read=False,
          text="Files that no filetype config matches, one row per name pattern (every digit as #). "
               "'reason': no 'filetype_id' matches the name, or a filetype matches the name but its "

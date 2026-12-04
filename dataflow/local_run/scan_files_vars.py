@@ -70,6 +70,7 @@ from ..filetypereader.funcs import read_configfile
 from ..main import DataFlow, RunError, EXIT_CANNOT_RUN, EXIT_OK
 from .report_html import build_report
 from .scan_combine import write_scan
+from .batch_db import bucket_of, plan_deletes, prepare_upload, DELETE_COLS
 
 DIRCONF_DEFAULT = r'F:\dev\poet\configs'
 NOT_DEFINED = '-not-defined-'
@@ -100,12 +101,13 @@ def find_jobs(dirconf: Path, conf_dirs: dict, site: str, datatype: str,
 
 
 def run_job(job: dict) -> dict:
-    """One dry run, returns its exit code and run folder (also as target of a process pool)"""
+    """One dataflow run (dry run or upload), returns its exit code and run folder (also as target of a
+    process pool)"""
     logger.prepare_console_streams()
     res = dict(site=job['site'], datatype=job['datatype'], filegroup=job['filegroup'], year=job['year'],
                exit_code=None, run_folder='', error='')
     try:
-        dataflow = DataFlow(**job, ingest=False, testupload=False)
+        dataflow = DataFlow(**job)
         res.update(exit_code=dataflow.exit_code, run_folder=str(dataflow.dir_out_run))
     except RunError as e:
         res.update(exit_code=EXIT_CANNOT_RUN, error=str(e))
@@ -237,8 +239,8 @@ def job_folder_name(job: dict, with_site: bool = False) -> str:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Dry runs (nothing is uploaded): files with and without filetype, "
-                    "and variables that are not in the filetype configs",
+        description="Dry runs (default) or uploads per filegroup and year: files with and without filetype, "
+                    "variables that are not in the filetype configs",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument('site', help="Site, e.g. ch-dav, or 'all' (raw only): all sites in the configs")
     parser.add_argument('datatype', choices=['raw', 'processed'])
@@ -257,8 +259,15 @@ def main():
                         help="Only the newest files per job (by file mtime), 0 means all files")
     parser.add_argument('-l', '--filelimit', type=int, default=0,
                         help="Stop the file scan after this many files, 0 means no limit")
-    parser.add_argument('--nrows', type=int, default=50,
-                        help="Data rows read per file, 0 means all rows")
+    parser.add_argument('--nrows', type=int, default=None,
+                        help="Data rows read per file in dry runs, 0 means all rows (default 50; uploads read all)")
+    parser.add_argument('--upload', action='store_true',
+                        help="Upload to the bucket of the site (<site>_<datatype>): all rows, time resolution detected")
+    parser.add_argument('--test-upload', action='store_true', help="Upload to the test bucket 'a'")
+    parser.add_argument('--replace', action='store_true',
+                        help="With --upload or --test-upload: before uploading, delete the data of each job in the "
+                             "bucket (tags site and filegroup, the year of the job in UTC). Needs -y")
+    parser.add_argument('--yes', action='store_true', help="Upload without asking for confirmation")
     parser.add_argument('-p', '--processes', type=int, default=1,
                         help="Jobs run at the same time (console lines of parallel jobs mix)")
     args = parser.parse_args()
@@ -275,6 +284,17 @@ def main():
         parser.error(str(e))
     if args.month and (not isinstance(years, list) or len(years) != 1):
         parser.error("--month needs exactly one --year")
+    uploading = args.upload or args.test_upload
+    if args.upload and args.test_upload:
+        parser.error("give --upload or --test-upload, not both")
+    if uploading and args.files_only:
+        parser.error("--files-only reads no file, it cannot upload")
+    if uploading and args.nrows is not None:
+        parser.error("uploads read all rows, --nrows only works for dry runs")
+    if args.replace and not uploading:
+        parser.error("--replace needs --upload or --test-upload")
+    if args.replace and years is None:
+        parser.error("--replace needs years (-y), it deletes the data of each year")
 
     logger.prepare_console_streams()
     dirconf = Path(args.dirconf)
@@ -294,18 +314,28 @@ def main():
                 continue
             jobs.append(dict(site=s, datatype=args.datatype, access=args.access, filegroup=fg, dirconf=str(dirconf),
                              year=y, month=args.month, filelimit=args.filelimit, newestfiles=args.newestfiles,
-                             nrows=args.nrows or None, scan_only=args.files_only,
-                             detect_freq=False))  # The scan does not need the time resolution
+                             scan_only=args.files_only, ingest=uploading, testupload=args.test_upload,
+                             # Dry runs: first rows only, no time resolution detection (faster). Uploads:
+                             # all rows, detection, the same as a normal run (stable 'freq' tag)
+                             nrows=None if uploading else ((50 if args.nrows is None else args.nrows) or None),
+                             detect_freq=uploading))
 
     # Output: one folder for this call, one folder per job inside it
     #   <out_dataflow>/runs/<site>/<datatype>/DF-<date-time>_<years>_<mode>/<filegroup>_<year>/
-    folder = call_folder(Path(conf_dirs['out_dataflow']) / 'runs', jobs, mode_tag='files-only' if args.files_only
-                         else 'dry-run', stamp=f"{dt.datetime.now():%Y%m%d-%H%M%S}")
+    mode_tag = ('test-upload' if args.test_upload else 'upload' if args.upload
+                else 'files-only' if args.files_only else 'dry-run') + ('-replace' if args.replace else '')
+    folder = call_folder(Path(conf_dirs['out_dataflow']) / 'runs', jobs, mode_tag=mode_tag,
+                         stamp=f"{dt.datetime.now():%Y%m%d-%H%M%S}") if jobs else None
     several_sites = len({j['site'] for j in jobs}) > 1
     for j in jobs:
         j['dir_out'] = str(folder / job_folder_name(j, with_site=several_sites))
 
-    mode = "FILES ONLY, no file is read" if args.files_only else "DRY RUN, nothing is written to the database"
+    buckets = sorted({bucket_of(j) for j in jobs})
+    if uploading:
+        mode = f"{'TEST UPLOAD' if args.test_upload else 'UPLOAD'} to bucket {', '.join(buckets)}" \
+               + (", REPLACE: the data of each job is deleted first" if args.replace else "")
+    else:
+        mode = "FILES ONLY, no file is read" if args.files_only else "DRY RUN, nothing is written to the database"
     if years is None:
         period = "all years in one job"
     elif isinstance(years, tuple):
@@ -314,8 +344,9 @@ def main():
         period = ', '.join(map(str, years))
     if args.month:
         period += f", month {args.month:02d}"
+    nrows = jobs[0]['nrows'] if jobs else None
     print(f"{mode}: {len(jobs)} jobs ({period}), newestfiles {args.newestfiles or 'all'}, "
-          f"nrows {args.nrows or 'all'}, {args.processes} at a time, "
+          f"nrows {nrows or 'all'}, {args.processes} at a time, "
           f"output in {folder}")
     for j in jobs:
         print(f"  {j['site']} {j['datatype']} {j['filegroup']}" + (f" {j['year']}" if j['year'] else ""))
@@ -324,6 +355,37 @@ def main():
     if not jobs:
         print("ERROR: no jobs, no year folder found", file=sys.stderr)
         sys.exit(EXIT_CANNOT_RUN)
+
+    # Uploads: confirmation, database check and (--replace) deletes, before any file is read
+    if uploading:
+        try:
+            deletes = plan_deletes(jobs, dirconf) if args.replace else []
+        except RunError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            sys.exit(EXIT_CANNOT_RUN)
+        for d in deletes:
+            print(f"  will delete  {d['bucket']}  {d['predicate']}  {d['start']:%Y-%m-%d %H:%M} .. "
+                  f"{d['stop']:%Y-%m-%d %H:%M} UTC")
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print("ERROR: uploads need a confirmation, run in a terminal or add --yes", file=sys.stderr)
+                sys.exit(EXIT_CANNOT_RUN)
+            what = "delete and upload" if deletes else "upload"
+            if input(f"\nType 'yes' to {what} ({len(jobs)} jobs, bucket {', '.join(buckets)}): ").strip() != 'yes':
+                print("Cancelled, nothing was written to the database.")
+                sys.exit(EXIT_CANNOT_RUN)
+        folder.mkdir(parents=True, exist_ok=True)
+        earliest = min((dt.datetime(int(j['year']), j.get('month') or 1, 1, tzinfo=dt.timezone.utc)
+                        for j in jobs if j['year']), default=None)
+        try:
+            prepare_upload(dirconf, set(buckets), earliest, deletes)
+        except RunError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            sys.exit(EXIT_CANNOT_RUN)
+        finally:
+            if deletes:
+                pd.DataFrame(deletes, columns=DELETE_COLS).to_csv(folder / f"0-3_{folder.name}_deleted.csv",
+                                                                  index=False)
 
     if args.processes > 1:
         with multiprocessing.Pool(processes=args.processes) as pool:
