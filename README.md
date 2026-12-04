@@ -195,7 +195,7 @@ optional arguments:
                         File limit, 0 corresponds to no limit. (default: 0)                                                                                          
   -n NEWESTFILES, --newestfiles NEWESTFILES                                                                                                                          
                         Consider newest files only, 0 means keep all files, e.g. 3 means keep 3 newest files. Is applied after FILELIMIT was considered. (default: 0)
-  --dry-run             Scan and read all files and write all reports (e.g. 3-4_*_units_missing.csv), but write nothing to the
+  --dry-run             Scan and read all files and write all reports (e.g. 3-2_*_units_missing.csv), but write nothing to the
                         database. Does not connect to the database and does not need the database settings (dbconf.yaml).
   --test-upload         Upload to the test bucket 'a' instead of the bucket of the site (<site>_<datatype>).
 ```
@@ -271,15 +271,15 @@ added to `units.yaml` later, a new upload creates a second series next to the `-
 To find such units before uploading:
 
 1. Run a scan without upload for the sites and filegroups to check: the CLI with `--dry-run`
-   (e.g. on gl-calcs, where all data is mounted), or `local_run.py` with `INGEST = False`. Each run writes `3-4_*_units_missing.csv` (one row per unit) and
-   `3-5_*_units_missing_vars.csv` (one row per variable) if units are missing.
+   (e.g. on gl-calcs, where all data is mounted), or `local_run.py` with `INGEST = False`. Each run writes `3-2_*_units_missing.csv` (one row per unit) if units are missing,
+   and `3-1_*_varscanner_vars_coverage.csv` (column `units_missing`, one row per variable).
 2. Combine all runs and check the configs:
 
    ```
    uv run python -m dataflow.local_run.units_report --dirconf F:\dev\poet\configs
    ```
 
-   This reads all `3-5_*` reports below the runs folder (`out_dataflow` from `dirs.yaml` + `runs`,
+   This reads all `3-1_*` reports below the runs folder (`out_dataflow` from `dirs.yaml` + `runs`,
    or `--runs <folder>`), checks the `units:` of all filetype configs against `units.yaml` (without
    reading data files), prints the units with the most variables first and writes four CSV files
    (`units_missing_scanned_per_unit/per_var.csv`, `units_missing_configs_per_unit/per_var.csv`) to

@@ -2,7 +2,7 @@
 
 Two parts, both written as CSV files to one output folder:
 
-1. Scanned files: collects the reports 3-5_*_units_missing_vars.csv of all runs below
+1. Scanned files: collects the variables with units_missing of the reports 3-1 of all runs below
    the runs folder (e.g. scan runs with ingest=False for many sites and filegroups) into
    one table per unit and one per variable. Units from file headers are only found here.
 2. Configs: checks the 'units:' of every variable in all filetype configs against
@@ -25,16 +25,37 @@ from ..common import unitsreport
 from ..filetypereader.funcs import get_conf_filetypes, read_configfile, ConfigError
 
 
+def _read_coverage(path: Path) -> pd.DataFrame:
+    """Variables of one report 3-1 whose units are not in units.yaml, as per-variable rows
+
+    Site, datatype and filegroup are from the run folder: <runs>/<site>/<datatype>/<filegroup>/<run id>.
+    """
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    df = df.loc[df['units_missing'] != ''].copy()
+    if df.empty:
+        return pd.DataFrame(columns=unitsreport.VAR_COLS)
+    site, datatype, filegroup = path.parent.parts[-4:-1]
+    df['unit'] = df['units_missing'].str.split('; ')
+    df = df.explode('unit')
+    df = df.rename(columns={'config_filetype': 'filetype', 'units_source': 'source',
+                            'n_files_with_data': 'n_files', 'last_file': 'example_file'})
+    df['site'], df['datatype'], df['filegroup'] = site, datatype, filegroup
+    return df[unitsreport.VAR_COLS]
+
+
 def collect_scanned(runs_dir: Path) -> tuple[pd.DataFrame, int]:
-    """Per-variable rows of all 3-5 reports below runs_dir, and the number of reports
+    """Per-variable rows with units not in units.yaml from all reports 3-1 below runs_dir,
+    and the number of reports
 
     The same variable can be in several runs (e.g. scans of different years): it is
     listed once, with the earliest first date, the latest last date and the sum of files.
     """
-    files = sorted(runs_dir.rglob('3-5_*_units_missing_vars.csv'))
+    files = sorted(runs_dir.rglob('3-1_*_varscanner_vars_coverage.csv'))
     if not files:
         return pd.DataFrame(columns=unitsreport.VAR_COLS), 0
-    df = pd.concat([pd.read_csv(f, dtype=str) for f in files], ignore_index=True)
+    df = pd.concat([_read_coverage(f) for f in files], ignore_index=True)
+    if df.empty:
+        return pd.DataFrame(columns=unitsreport.VAR_COLS), len(files)
     df['n_files'] = pd.to_numeric(df['n_files'], errors='coerce')
     for c in ('first_date', 'last_date'):
         df[c] = pd.to_datetime(df[c], utc=True, errors='coerce')
@@ -95,7 +116,7 @@ def main():
                                                  "from scan runs and from the configs")
     parser.add_argument('--dirconf', required=True, help="Folder with the configs (units.yaml, filegroups)")
     parser.add_argument('--runs', default=None, help="Folder with run outputs, searched recursively for "
-                                                     "3-5_*_units_missing_vars.csv (default: out_dataflow "
+                                                     "3-1_*_varscanner_vars_coverage.csv (default: out_dataflow "
                                                      "from dirs.yaml + 'runs')")
     parser.add_argument('--out', default=None, help="Output folder (default: <runs>/units_report_<date-time>)")
     args = parser.parse_args()
@@ -123,7 +144,7 @@ def main():
         out / 'units_missing_configs_per_var.csv', index=False)
 
     print(f"Units not in {dirconf / 'units.yaml'}")
-    _print_top(f"From scan runs ({n_reports} reports 3-5 found below {runs_dir}): "
+    _print_top(f"From scan runs ({n_reports} reports 3-1 found below {runs_dir}): "
                f"{len(scanned_units)} units, {len(scanned_vars)} variables", scanned_units)
     _print_top(f"From the filetype configs: {len(config_units)} units, {len(config_vars)} variables",
                config_units)

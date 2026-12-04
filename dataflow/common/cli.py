@@ -51,7 +51,7 @@ def get_args():
                              "Is applied after FILELIMIT was considered.")
 
     parser.add_argument('--dry-run', action='store_true',
-                        help="Scan and read all files and write all reports (e.g. 3-4_*_units_missing.csv), "
+                        help="Scan and read all files and write all reports (e.g. 3-2_*_units_missing.csv), "
                              "but write nothing to the database. Does not connect to the database and "
                              "does not need the database settings (dbconf.yaml).")
     parser.add_argument('--test-upload', action='store_true',

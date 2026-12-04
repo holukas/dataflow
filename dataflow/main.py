@@ -234,6 +234,152 @@ def _is_windows_path(path) -> bool:
     return s.startswith('\\\\') or bool(re.match(r'^[A-Za-z]:[\\/]', s))
 
 
+# Report 1-2: files without filetype, one row per name pattern
+NO_FILETYPE_COLS = ['name_pattern', 'n_files', 'reason', 'first_mtime', 'last_mtime', 'folders', 'example_file']
+
+
+def no_filetype_table(filescanner_df: pd.DataFrame) -> pd.DataFrame:
+    """Files without filetype grouped by name pattern (every digit as '#'), so that files of
+    one kind (e.g. one per day) are one row, to write the 'filetype_id' of a new filetype"""
+    df = filescanner_df.loc[filescanner_df['config_filetype'] == '-not-defined-'].copy()
+    if df.empty:
+        return pd.DataFrame(columns=NO_FILETYPE_COLS)
+    df['name_pattern'] = df['filename'].map(lambda f: re.sub(r'\d', '#', str(f)))
+    df['folder'] = df['filepath'].map(lambda p: str(Path(p).parent))
+
+    def _folders(s, n_max=3):
+        v = sorted(set(s))
+        return '; '.join(v[:n_max]) + (f"; ... ({len(v)} folders)" if len(v) > n_max else "")
+
+    def _reasons(s, n_max=3):
+        v = sorted(set(str(r) for r in s if r))
+        return ' | '.join(v[:n_max]) + (f" | ... ({len(v)} reasons)" if len(v) > n_max else "")
+
+    if 'no_filetype_reason' not in df.columns:
+        df['no_filetype_reason'] = ''
+    out = df.groupby('name_pattern', sort=True).agg(
+        n_files=('filepath', 'size'),
+        reason=('no_filetype_reason', _reasons),
+        first_mtime=('filemtime', 'min'),
+        last_mtime=('filemtime', 'max'),
+        folders=('folder', _folders),
+        example_file=('filepath', lambda s: str(s.iloc[-1]))).reset_index()
+    return out.sort_values(['n_files', 'name_pattern'], ascending=[False, True])[NO_FILETYPE_COLS]
+
+
+# Report 1-1: filetypes of the config and the files they matched
+FILETYPES_COLS = ['filetype', 'status', 'n_files', 'priority', 'filetype_id', 'filetype_dateparser',
+                  'valid_from', 'valid_to', 'n_vars']
+
+
+def filetypes_table(conf_filetypes: dict, filescanner_df: pd.DataFrame, period=None) -> pd.DataFrame:
+    """One row per filetype, in the order they are checked. status: 'ok' (files found),
+    'no files' (valid in the scanned period, but no file matched), 'not valid in period'
+    (period: (first, last) datetime of the scanned year/month, None for all years),
+    'ignored' (name ends with -IGNORE)"""
+    counts = filescanner_df['config_filetype'].value_counts() if len(filescanner_df) else pd.Series(dtype=int)
+    rows = []
+    for ft, conf in conf_filetypes.items():
+        n = int(counts.get(ft, 0))
+        v_from, v_to = conf.get('filetype_valid_from'), conf.get('filetype_valid_to')
+        if str(ft).endswith('-IGNORE'):
+            status = 'ignored'
+        elif n:
+            status = 'ok'
+        elif period and v_from is not None and v_to is not None and (v_from > period[1] or v_to < period[0]):
+            status = 'not valid in period'
+        else:
+            status = 'no files'
+        n_vars = sum(len(conf.get(k) or {}) for k in ('data_vars', 'data_vars2') if isinstance(conf.get(k), dict))
+        _list = lambda x: ' '.join(map(str, x)) if isinstance(x, list) else str(x)
+        rows.append(dict(filetype=ft, status=status, n_files=n, priority=conf.get('filetype_priority', 0),
+                         filetype_id=_list(conf.get('filetype_id')),
+                         filetype_dateparser=_list(conf.get('filetype_dateparser')),
+                         valid_from=v_from, valid_to=v_to, n_vars=n_vars))
+    return pd.DataFrame(rows, columns=FILETYPES_COLS)
+
+
+# Report 3-1: variables of the config and of the files, per filetype
+COVERAGE_COLS = ['config_filetype', 'raw_varname', 'status', 'in_config', 'field', 'measurement',
+                 'units_config', 'units_header', 'units_lookup', 'units_source', 'units_missing', 'units_note',
+                 'n_files_read', 'n_files_found', 'n_files_with_data', 'n_values', 'first_date', 'last_date',
+                 'first_file', 'last_file']
+
+
+def coverage_table(column_rows: list[dict], conf_filetypes: dict, conf_unitmapper: dict) -> pd.DataFrame:
+    """One row per variable of a filetype: all variables of 'data_vars' and all columns of
+    the files that were read, so that both directions show (in the files but not in the
+    config, in the config but not in the files).
+
+    column_rows: one dict per column and file with config_filetype, raw_varname, raw_units,
+    filename, n_values, first_date, last_date (of the values in the file).
+    status: 'ok', 'not in config' (not uploaded), 'not in files', 'no data' (found, but empty
+    in all files), 'in some files'. 'data_vars' is a whitelist of allowed variables and files
+    change over time, so only 'not in config' needs a look; the others are information.
+    Units (variables in the config): units_lookup is the unit looked up in units.yaml (the
+    config 'units:', or the file header if 'units: false'), units_source where it is from,
+    units_missing the ones that are not a key in units.yaml (these variables get units
+    '-not-defined-'). units_note: the config unit differs from the file header.
+    Dates in UTC.
+    """
+    if not column_rows:
+        return pd.DataFrame(columns=COVERAGE_COLS)
+    df = pd.DataFrame(column_rows)
+    for c in ('first_date', 'last_date'):
+        df[c] = pd.to_datetime(df[c], utc=True, errors='coerce')
+    rows = []
+    for ft, g in df.groupby('config_filetype', sort=True):
+        conf = conf_filetypes.get(ft, {})
+        cvars = {}
+        for key in ('data_vars', 'data_vars2'):
+            if isinstance(conf.get(key), dict):
+                cvars.update(conf[key])
+        n_read = g['filename'].nunique()
+        found = {}
+        for name, gv in g.groupby('raw_varname', sort=False):
+            found[name] = dict(n_found=gv['filename'].nunique(),
+                               n_data=gv.loc[gv['n_values'] > 0, 'filename'].nunique(),
+                               n_values=int(gv['n_values'].sum()),
+                               first_date=gv['first_date'].min(), last_date=gv['last_date'].max(),
+                               units=sorted(set(str(u) for u in gv['raw_units'])),
+                               first=gv['filename'].min(), last=gv['filename'].max())
+        for name in list(cvars) + sorted(n for n in found if n not in cvars):
+            in_config = name in cvars
+            settings = cvars.get(name) if isinstance(cvars.get(name), dict) else {}
+            f = found.get(name, dict(n_found=0, n_data=0, n_values=0, first_date=None, last_date=None,
+                                     units=[], first='', last=''))
+            if not in_config:
+                status = 'not in config'
+            elif not f['n_found']:
+                status = 'not in files'
+            elif not f['n_data']:
+                status = 'no data'
+            elif f['n_found'] < n_read:
+                status = 'in some files'
+            else:
+                status = 'ok'
+            u_conf = settings.get('units') if in_config else None
+            lookup, source, missing, note = [], '', [], ''
+            if in_config:
+                # Same rule as unitsreport.missing_unit_of_var and _get_units_naming_convention
+                if u_conf:
+                    lookup, source = [str(u_conf)], unitsreport.SOURCE_CONFIG
+                    if any(u not in ('-not-given-', str(u_conf)) for u in f['units']):
+                        note = 'config differs from file header'
+                else:
+                    lookup, source = f['units'], unitsreport.SOURCE_FILE
+                missing = [u for u in lookup if u not in conf_unitmapper]
+            rows.append(dict(config_filetype=ft, raw_varname=name, status=status, in_config=in_config,
+                             field=settings.get('field', ''), measurement=settings.get('measurement', ''),
+                             units_config='' if not in_config else ('false' if u_conf is False else u_conf),
+                             units_header='; '.join(f['units']), units_lookup='; '.join(lookup),
+                             units_source=source, units_missing='; '.join(missing), units_note=note,
+                             n_files_read=n_read, n_files_found=f['n_found'], n_files_with_data=f['n_data'],
+                             n_values=f['n_values'], first_date=f['first_date'], last_date=f['last_date'],
+                             first_file=f['first'], last_file=f['last']))
+    return pd.DataFrame(rows, columns=COVERAGE_COLS)
+
+
 class DataFlow:
 
     def __init__(
@@ -249,8 +395,24 @@ class DataFlow:
             newestfiles: int = 0,
             nrows: int = None,
             testupload: bool = False,
-            ingest: bool = True
+            ingest: bool = True,
+            scan_only: bool = False,
+            detect_freq: bool = True,
+            dir_out: str = None
     ):
+        """Runs the whole job
+
+        Not on the CLI, for local scripts such as local_run/scan_files_vars.py:
+        - dir_out: the run folder itself (reports and log), e.g. a job folder inside the folder
+          of a scan; default <out dir from dirs.yaml>/runs/<site>/<datatype>/<filegroup>/<run id>.
+        - scan_only: only scan for files and write reports 1-*, read no file.
+        - detect_freq: False skips the detection of the time resolution of each file (faster);
+          the 'freq' tag is then 'data_raw_freq' of the config. Only for dry runs (ingest=False),
+          an upload with other 'freq' tags than a normal run would create second series.
+        """
+        if ingest and not detect_freq:
+            raise RunError("detect_freq=False only works for dry runs (ingest=False): the 'freq' tag "
+                           "would differ from normal runs and create second series in the database")
 
         # Args
         self.site = site
@@ -265,6 +427,9 @@ class DataFlow:
         self.nrows = nrows
         self.testupload = testupload  # If True, upload data to 'a' bucket in database
         self.ingest = ingest  # If False, the upload part of the script will be skipped
+        self.scan_only = scan_only
+        self.detect_freq = detect_freq
+        self.dir_out = dir_out
         self.t_start = time.perf_counter()
         self.started = dt.datetime.now()
 
@@ -292,13 +457,14 @@ class DataFlow:
         # Inititate variable for connection to database, only filled if varscanner is executed
         # self.dbc = None
 
-        self.filepath_filescanner_filetypes_df = None  # Found files with defined filetypes
         self.filescanner_filetypes_df = pd.DataFrame()  # Collect info about found files
         # Info for each variable and each file (reports 3-* and 2-0). Collected as lists of
         # dicts and turned into tables once in _store_info_csv: growing a DataFrame with
         # pd.concat per row gets slower with every row (issue #43).
         self._varscanner_rows = []
         self._filedata_details_rows = []
+        # Every column of every file that was read, also empty ones (report 3-1)
+        self._column_rows = []
         self.varscanner_df = pd.DataFrame()
         self.filedata_details_df = pd.DataFrame()
 
@@ -308,7 +474,7 @@ class DataFlow:
         self.failed_files = []  # (filepath, error) for files that raised an error
         self.unreadable = []  # (path, error) for folders and files the filescanner could not read
         self.units_missing = []  # One record per variable and file with units not in units.yaml
-        self.units_missing_per_unit = pd.DataFrame()  # Report 3-4, filled in _store_info_csv
+        self.units_missing_per_unit = pd.DataFrame()  # Report 3-2, filled in _store_info_csv
 
         # Database writes, filled by the write callbacks (they run in a background thread)
         self._write_lock = threading.Lock()
@@ -321,12 +487,14 @@ class DataFlow:
     def run(self):
         crashed = False
         try:
-            self.filescanner_filetypes_df, self.filepath_filescanner_filetypes_df = self._filescanner()
+            self.filescanner_filetypes_df = self._filescanner()
 
             # Check if any files were found
             if len(self.filescanner_filetypes_df) == 0:
                 self.log.warning(f"No files with a filetype found for filegroup {self.filegroup} "
                                  f"in {self.dir_source}, nothing to do.")
+            elif self.scan_only:
+                self.log.info("Scan only, no file is read.")
             else:
                 self._varscanner()
         except Exception as e:
@@ -354,7 +522,7 @@ class DataFlow:
             outfile = self.dir_out_run / f"4-0_{self.run_id}_failed_files.csv"
             pd.DataFrame(self.failed_files, columns=['filepath', 'error']).to_csv(outfile, index=False)
 
-    def _filescanner(self) -> tuple[pd.DataFrame, Path]:
+    def _filescanner(self) -> pd.DataFrame:
         """Call FileScanner"""
         self.log.debug(f"Scanning {self.dir_source} for files ...")
         filescanner = FileScanner(dir_src=self.dir_source,
@@ -375,17 +543,15 @@ class DataFlow:
             outfile = self.dir_out_run / f"1-4_{self.run_id}_filescanner_unreadable.csv"
             pd.DataFrame(self.unreadable, columns=['path', 'error']).to_csv(outfile, index=False)
 
-        # All found files
+        # All found files with their filetype (-not-defined- if none, ending in -IGNORE if ignored)
         outfile = self.dir_out_run / f"1-0_{self.run_id}_filescanner.csv"
         filescanner_df.to_csv(outfile, index=False)
 
         # Files with found filetype. Each file once, by full path: files with the same name
         # in different folders are all processed (before, only the first one was).
-        filepath_filescanner_filetypes_df = self.dir_out_run / f"1-1_{self.run_id}_filescanner_filetypes.csv"
         filescanner_filetypes_df = filescanner_df.loc[filescanner_df['config_filetype'] != '-not-defined-', :].copy()
         filescanner_filetypes_df = \
             filescanner_filetypes_df[~filescanner_filetypes_df['filepath'].astype(str).duplicated(keep='first')]
-        filescanner_filetypes_df.to_csv(filepath_filescanner_filetypes_df, index=False)
         _same_name = filescanner_filetypes_df['filename'].duplicated(keep=False)
         if _same_name.any():
             # E.g. a corrected and an older copy of a file: the data of the file processed
@@ -405,21 +571,35 @@ class DataFlow:
                       f"{n_all - n_ft} without filetype{_ign}")
         for ft, n in filescanner_filetypes_df['config_filetype'].value_counts().sort_index().items():
             self.log.info(f"  {n:>5}  {ft}")
-        for rix, row in filescanner_filetypes_df.iterrows():
-            self.log.debug(f"File with filetype: {row['filename']}  ->  {row['config_filetype']}")
-        for rix, row in filescanner_df.loc[filescanner_df['config_filetype'] == '-not-defined-'].iterrows():
-            self.log.debug(f"File without filetype: {row['filepath']}")
+        # Every file with its filetype is already in the log ('Found file #n', filescanner)
 
-        # Files without filetypes
+        # Filetypes of the config with the number of files they matched
+        outfile = self.dir_out_run / f"1-1_{self.run_id}_filescanner_filetypes.csv"
+        filetypes_df = filetypes_table(conf_filetypes=self.conf_filetypes, filescanner_df=filescanner_df,
+                                       period=self._scan_period())
+        filetypes_df.to_csv(outfile, index=False)
+        _unused = filetypes_df.loc[filetypes_df['status'] == 'no files', 'filetype'].tolist()
+        if _unused:
+            self.log.info(f"  {len(_unused)} filetypes valid in this period matched no file (see 1-1_*.csv)")
+
+        # Files without filetype, one row per name pattern (the files are in 1-0)
         outfile = self.dir_out_run / f"1-2_{self.run_id}_filescanner_filetype_not_defined.csv"
-        filescanner_df.loc[filescanner_df['config_filetype'] == '-not-defined-', :].to_csv(outfile, index=False)
+        no_filetype_table(filescanner_df).to_csv(outfile, index=False)
 
-        # Ignored filetypes
-        outfile = self.dir_out_run / f"1-3_{self.run_id}_filescanner_filetypes_defined_but_ignored.csv"
-        ignored = list(map(lambda x: x.endswith('-IGNORE'), filescanner_df['config_filetype']))
-        filescanner_df[ignored].to_csv(outfile, index=False)
+        # Files skipped because of their extension or name
+        outfile = self.dir_out_run / f"1-3_{self.run_id}_filescanner_skipped.csv"
+        pd.DataFrame(filescanner.skipped, columns=['filepath', 'reason']).to_csv(outfile, index=False)
 
-        return filescanner_filetypes_df, filepath_filescanner_filetypes_df
+        return filescanner_filetypes_df
+
+    def _scan_period(self):
+        """(first, last) datetime of the year/month folder that is scanned, None for all years"""
+        if not self.year:
+            return None
+        if not self.month:
+            return dt.datetime(self.year, 1, 1), dt.datetime(self.year, 12, 31, 23, 59, 59)
+        _next = dt.datetime(self.year + (self.month == 12), self.month % 12 + 1, 1)
+        return dt.datetime(self.year, self.month, 1), _next - dt.timedelta(seconds=1)
 
     def _varscanner(self):
         """Scan files found by 'filescanner' for variables and upload to database
@@ -728,24 +908,20 @@ class DataFlow:
             outfile = self.dir_out_run / f"3-0_{self.run_id}_varscanner.csv"
             self.varscanner_df.to_csv(outfile, index=False)
 
-            # Output found unique variables
-            varscanner_uniquevars_df = self.varscanner_df[['raw_varname']]
-            varscanner_uniquevars_df = varscanner_uniquevars_df.drop_duplicates()
-            outfile = self.dir_out_run / f"3-1_{self.run_id}_varscanner_vars_unique.csv"
-            varscanner_uniquevars_df.to_csv(outfile, index=False)
+        # Variables of the config and of the files, both directions, per filetype: also the
+        # variables not in the config (not uploaded) and the units not in units.yaml
+        if self._column_rows:
+            outfile = self.dir_out_run / f"3-1_{self.run_id}_varscanner_vars_coverage.csv"
+            coverage_table(self._column_rows, conf_filetypes=self.conf_filetypes,
+                           conf_unitmapper=self.conf_unitmapper or {}).to_csv(outfile, index=False)
 
-            # Output variables that were not greenlit (not defined in configs)
-            outfile = self.dir_out_run / f"3-3_{self.run_id}_varscanner_vars_not_greenlit.csv"
-            self.varscanner_df.loc[self.varscanner_df['greenlit'] == False, :].to_csv(outfile, index=False)
-
-        # Variables with units that are not in units.yaml (only written if there are any):
-        # 3-4 one row per unit (to decide unit by unit), 3-5 one row per variable
+        # Units that are not in units.yaml, one row per unit (only written if there are any).
+        # Per variable: report 3-1 (units_missing).
         if self.units_missing:
             per_var = unitsreport.per_var_table(self.units_missing)
             self.units_missing_per_unit = unitsreport.per_unit_table(per_var)
-            self.units_missing_per_unit.to_csv(self.dir_out_run / f"3-4_{self.run_id}_units_missing.csv",
+            self.units_missing_per_unit.to_csv(self.dir_out_run / f"3-2_{self.run_id}_units_missing.csv",
                                                index=False)
-            per_var.to_csv(self.dir_out_run / f"3-5_{self.run_id}_units_missing_vars.csv", index=False)
 
     def _set_data_raw_freq(self, filetypeconf, df_ix) -> str:
         data_raw_freq = filetypeconf['data_raw_freq']
@@ -858,6 +1034,17 @@ class DataFlow:
             counter = 0
             newvar = {}
 
+            # Report 3-1: every column of the file, also empty ones, before rawfuncs add columns.
+            # Not for -ICOSSEQ-: its columns are built from the data, not the names in the file.
+            if filetypeconf['data_special_format'] != '-ICOSSEQ-':
+                for var in df.columns:
+                    _values = df[var]
+                    self._column_rows.append(dict(config_filetype=config_filetype, raw_varname=var[0],
+                                                  raw_units=var[1], filename=filename,
+                                                  n_values=int(_values.count()),
+                                                  first_date=_values.first_valid_index(),
+                                                  last_date=_values.last_valid_index()))
+
             # Check if any functions need to be executed on raw data, if yes, execute
             newdata_df, newdata_vars = self._create_rawfunc_vars(df=df, data_vars=data_vars)
 
@@ -959,7 +1146,7 @@ class DataFlow:
                                    f"{newvar['field']} [{newvar['units']}] measurement={newvar['measurement']} "
                                    f"n={len(vardata)} bucket={newvar['db_bucket']}")
                     if newvar['units'] == '-not-defined-':
-                        # For reports 3-4 and 3-5: which unit is missing in units.yaml, and where
+                        # For report 3-2: which unit is missing in units.yaml, and where
                         # it comes from (filetype config or file header)
                         _unit, _source = unitsreport.missing_unit_of_var(
                             data_vars=data_vars, raw_varname=newvar['raw_varname'], raw_units=newvar['raw_units'])
@@ -985,12 +1172,14 @@ class DataFlow:
                                 self.writes['points_sent'] += len(lines)
                             write_api.write(newvar['db_bucket'], record=lines, write_precision='s')
                     filestats['uploaded'] += 1
+                    n_values = len(vardata)
                 else:
-                    # Not listed in the log, see report 3-3_*_varscanner_vars_not_greenlit.csv
+                    # Not listed in the log, see report 3-1_*_varscanner_vars_coverage.csv
                     filestats['not_greenlit'] += 1
+                    n_values = int(df[var].count())
 
-                # Collect variable info (reports 3-*)
-                self._varscanner_rows.append(dict(newvar))
+                # Collect variable info (reports 3-*), with the file it is from
+                self._varscanner_rows.append(dict(newvar, filename=filename, n_values=n_values))
 
             if empty_vars:
                 self.log.debug(f"{ftag} {len(empty_vars)} variables without data, not uploaded: "
@@ -1264,6 +1453,13 @@ class DataFlow:
         return bool(series.notna().any())  # Same as 'not series.dropna().empty', without a copy
 
     def _detect_frequency(self, df, data_raw_freq) -> dict:
+        # Skipped (detect_freq=False, dry runs only): the config value is used as tag, no
+        # mismatch check
+        if not self.detect_freq:
+            return {'freq_detected': '-skipped-', 'freq_tag': data_raw_freq, 'freq_unstable': True,
+                    'freq_match': '-skipped-', 'freqfrom_full': '-skipped-',
+                    'freqfrom_timedelta': '-skipped-', 'freqfrom_progressive': '-skipped-'}
+
         # Time resolution cannot be detected for files which
         # contain only one single record.
         if len(df.index) == 1:
@@ -1677,6 +1873,8 @@ class DataFlow:
 
     def _set_outdir(self) -> Path:
         """Set the output folder for run results"""
+        if self.dir_out:
+            return Path(self.dir_out).parent
         # 'mount' runs on gl-calcs, all other access types ('server', 'local') run off-server
         _key = 'out_dataflow_mount' if self.access == 'mount' else 'out_dataflow'
         return Path(self.conf_dirs[_key]) / 'runs'
@@ -1749,7 +1947,10 @@ class DataFlow:
 
     def _create_outdir_run(self, rootdir: Path) -> Path:
         """Create output dir for current run"""
-        path = Path(rootdir) / self.site / self.datatype / self.filegroup / f"{self.run_id}"
+        if self.dir_out:
+            path = Path(self.dir_out)
+        else:
+            path = Path(rootdir) / self.site / self.datatype / self.filegroup / f"{self.run_id}"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -1800,6 +2001,8 @@ class DataFlow:
         _period = "all years" if not self.year else             (f"{self.year}" if not self.month else f"{self.year}-{str(self.month).zfill(2)}")
         _bucket = "a (test upload)" if self.testupload else f"{self.site}_{self.datatype}"
         _mode = "upload to database" if self.ingest else "DRY RUN, nothing is written to the database"
+        if self.scan_only:
+            _mode = "SCAN ONLY, no file is read, nothing is written to the database"
         _limits = [f"{k} {v}" for k, v in [('filelimit', self.filelimit), ('newestfiles', self.newestfiles),
                                            ('nrows', self.nrows)] if v]
         self.log.info(f"dataflow {self.version} | {self.started:%Y-%m-%d %H:%M:%S} | "
@@ -1808,6 +2011,7 @@ class DataFlow:
         self.log.info(f"  source:  {self.dir_source}")
         self.log.info(f"  bucket:  {_bucket} | {_mode}")
         self.log.info(f"  output:  {self.dir_out_run}")
+        self.log.info(f"  configs: {self.dirconf}")
 
         # Log file only
         self.log.debug(f"run id: {self.run_id}")
@@ -1816,7 +2020,8 @@ class DataFlow:
         self.log.debug(f"args: site={self.site} datatype={self.datatype} access={self.access} "
                        f"filegroup={self.filegroup} dirconf={self.dirconf} year={self.year} month={self.month} "
                        f"filelimit={self.filelimit} newestfiles={self.newestfiles} nrows={self.nrows} "
-                       f"testupload={self.testupload} ingest={self.ingest}")
+                       f"testupload={self.testupload} ingest={self.ingest} "
+                       f"scan_only={self.scan_only} detect_freq={self.detect_freq}")
         self._log_filetype_overview()
 
     def _log_filetype_overview(self):
@@ -1848,11 +2053,11 @@ class DataFlow:
             if st['empty']:
                 _vars.append(f"{st['empty']} empty")
             if st['not_greenlit']:
-                _vars.append(f"{st['not_greenlit']} not in config (see 3-3_*.csv)")
+                _vars.append(f"{st['not_greenlit']} not in config (see 3-1_*.csv)")
             self.log.info(f"  variables: {', '.join(_vars)}")
-        _lines = unitsreport.summary_lines(self.units_missing_per_unit)
+        _lines = unitsreport.summary_lines(self.units_missing_per_unit, ingest=self.ingest)
         if _lines:
-            self.log.warning(f"{_lines[0]} see 3-4_*_units_missing.csv")
+            self.log.warning(f"{_lines[0]} see 3-2_*_units_missing.csv")
             for _line in _lines[1:]:
                 self.log.warning(_line)
         if st['freq_mismatch']:

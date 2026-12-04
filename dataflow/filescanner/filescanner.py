@@ -43,7 +43,7 @@ class FileScanner:
                'config_filetype', 'filedate', 'filepath', 'filesize',
                'db_bucket', 'filemtime',
                'id',
-               'data_version', 'special_format']
+               'data_version', 'special_format', 'no_filetype_reason']
 
     # Modification time in seconds since 1970 (UTC), only used to sort for 'newestfiles'
     _mtime_col = '_mtime_s'
@@ -102,6 +102,7 @@ class FileScanner:
 
         # Counts for the run summary
         self.n_ignored = 0  # Files skipped because of ignored_extensions or ignored_strings
+        self.skipped = []  # (path, reason) of these files (report 1-3)
         self.n_found = 0  # Files found before 'newestfiles' was applied
         self.unreadable = []  # (path, error) for folders and files that could not be read
 
@@ -148,6 +149,7 @@ class FileScanner:
         """
         newfile['filedate'] = newfile['config_filetype'] = \
             newfile['db_bucket'] = newfile['id'] = '-not-defined-'
+        reasons = []  # Why filetypes whose 'filetype_id' matches the name were not used
 
         for filetype, filetype_ids, dateparsers, filetypeconf in self._filetypes:
 
@@ -165,12 +167,14 @@ class FileScanner:
             if filetypeconf['filegroup'] == '20_ec_fluxes' \
                     and filetypeconf['data_version'] == 'eddypro_level-0' \
                     and not 'Level-0' in str(newfile['filepath'].parent):
+                reasons.append(f"{filetype}: not in a 'Level-0' folder")
                 continue
 
             filedate = self._parse_filedate(newfile=newfile, dateparsers=dateparsers, mtime=mtime)
 
             # Continue with next filetype if no filedate could be parsed
             if not filedate:
+                reasons.append(f"{filetype}: no filedate from {', '.join(str(p) for p, _ in dateparsers)}")
                 continue
 
             # Check date: file must be within defined date range for this filetype
@@ -182,8 +186,14 @@ class FileScanner:
                 newfile['id'] = matched_id
                 newfile['data_version'] = filetypeconf['data_version']
                 newfile['special_format'] = self._detect_special_format(filetype=filetype)
+                newfile['no_filetype_reason'] = ''
                 return newfile
+            reasons.append(f"{filetype}: filedate {filedate:%Y-%m-%d %H:%M} outside "
+                           f"{filetypeconf['filetype_valid_from']:%Y-%m-%d %H:%M} .. "
+                           f"{filetypeconf['filetype_valid_to']:%Y-%m-%d %H:%M}")
 
+        # Reports 1-0/1-2: no filetype at all, or filetypes that do not fit this file
+        newfile['no_filetype_reason'] = '; '.join(reasons) if reasons else 'no filetype_id matches the name'
         return newfile
 
     @staticmethod
@@ -234,18 +244,19 @@ class FileScanner:
                 return sf
         return False
 
-    def _is_ignored(self, filename: str) -> bool:
-        """Check if a file is skipped because of its extension or name"""
+    def _ignore_reason(self, filename: str):
+        """Why a file is skipped because of its extension or name, None if it is not skipped"""
         suffix = Path(filename).suffix.lower()
         if suffix in self.ignored_extensions:
-            return True
+            return f"extension {suffix} (ignored_extensions)"
         # Case is ignored here, so that e.g. 'X.CSV.GZ' (pattern '*.csv.gz') is not skipped
         # but listed as a file without filetype in report 1-2
         if suffix in self.ignored_extensions_without_filetype:
             filename_lower = filename.lower()
             if not any(fnmatch.fnmatchcase(filename_lower, _id) for _id in self._all_filetype_ids_lower):
-                return True
-        return any(fnmatch.fnmatchcase(filename, pattern) for pattern in self.ignored_strings)
+                return f"extension {suffix} and no filetype_id matches the name"
+        pattern = next((p for p in self.ignored_strings if fnmatch.fnmatchcase(filename, p)), None)
+        return f"name matches {pattern} (ignored_strings)" if pattern else None
 
     def _walk(self, folder: str):
         """Yield (folder, files) for a folder and all its subfolders, like os.walk(), sorted
@@ -305,8 +316,10 @@ class FileScanner:
             for entry in files:
                 filename = entry.name
 
-                if self._is_ignored(filename=filename):
+                reason = self._ignore_reason(filename=filename)
+                if reason:
                     self.n_ignored += 1
+                    self.skipped.append((str(root / filename), reason))
                     continue
 
                 filepath = root / filename

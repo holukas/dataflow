@@ -5,7 +5,7 @@ When the unit is added to units.yaml later, a new upload creates a second series
 to the '-not-defined-' one (issue #14). These reports show what is missing, so units.yaml
 or the filetype configs can be fixed before the data is uploaded.
 
-Used by DataFlow (reports 3-4 and 3-5 of each run) and by
+Used by DataFlow (report 3-2 of each run, the per-variable columns of 3-1) and by
 dataflow.local_run.units_report (combined report of many runs, and a check of the
 configs without scanning files).
 """
@@ -82,8 +82,9 @@ def per_unit_table(per_var: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values(['n_vars', 'unit'], ascending=[False, True]).reset_index(drop=True)[UNIT_COLS]
 
 
-def summary_lines(per_unit: pd.DataFrame, max_units: int = 8) -> list[str]:
-    """Short text for the console: number of units and variables, the biggest units first"""
+def summary_lines(per_unit: pd.DataFrame, max_units: int = 8, ingest: bool = True) -> list[str]:
+    """Short text for the console: number of units and variables, the biggest units first
+    (ingest=False: dry run, nothing was uploaded)"""
     if per_unit.empty:
         return []
     n_units, n_vars = len(per_unit), int(per_unit['n_vars'].sum())
@@ -92,5 +93,6 @@ def summary_lines(per_unit: pd.DataFrame, max_units: int = 8) -> list[str]:
     shown = [f"{r.unit} ({'file' if r.source == SOURCE_FILE else r.source}, {r.n_vars} vars)"
              for r in per_unit.head(max_units).itertuples()]
     more = f", ... ({n_units - max_units} more)" if n_units > max_units else ""
-    return [f"{_u} not in units.yaml ({_v}, uploaded with units '-not-defined-'):",
+    _upload = "uploaded" if ingest else "would be uploaded"
+    return [f"{_u} not in units.yaml ({_v}, {_upload} with units '-not-defined-'):",
             f"  {', '.join(shown)}{more}"]
