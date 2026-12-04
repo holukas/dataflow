@@ -371,8 +371,10 @@ detected in a scan (faster). To rebuild the page of an existing job folder:
 
 ## Checking units before uploading (scan run)
 
-A unit that is not a key in `units.yaml` is uploaded with `units=-not-defined-`. When the unit is
-added to `units.yaml` later, a new upload creates a second series next to the `-not-defined-` one.
+A unit that is not a key in `units.yaml` is uploaded with `units=-not-defined-` (on purpose: the
+data is uploaded also before `units.yaml` is complete). When the unit is added to `units.yaml`
+later, a new upload creates a second series next to the `-not-defined-` one, so upload that
+filegroup again with `--replace`, which deletes the old data first.
 To find such units before uploading:
 
 1. Run a scan without upload for the sites and filegroups to check: the CLI with `--dry-run`

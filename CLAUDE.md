@@ -96,8 +96,9 @@ path is passed as the `dirconf` CLI arg. `dataflow` reads, from `dirconf`:
   or `false` to keep the key unchanged. The unit looked up is the variable's `units:` from the
   filetype config, or, if that is `false`, the unit from the file header (`-not-given-` for files
   without a units row). **Units not present as a key get `units=-not-defined-` and are still
-  uploaded** (the comment in `units.yaml` says "ignored", which is not true; whether to skip them is
-  still open, issue #14). Report `3-2_*` (per unit) and the `units_missing` column of `3-1_*` (per variable) of each run, and `dataflow.local_run.units_report`
+  uploaded**, on purpose (decided in issue #14: the data must be in the database, also before
+  `units.yaml` is complete). Adding the unit later gives a second series on the next upload, so
+  the old `-not-defined-` one has to be deleted (e.g. `--replace`). Report `3-2_*` (per unit) and the `units_missing` column of `3-1_*` (per variable) of each run, and `dataflow.local_run.units_report`
   (`common/unitsreport.py`) list them.
 - `dirs.yaml` — base source dirs keyed by `<datatype>_<access>` (e.g. `raw_server`, `raw_mount`,
   `processed_local`), output dirs (`out_dataflow`, `out_dataflow_mount`), and per-site subfolder

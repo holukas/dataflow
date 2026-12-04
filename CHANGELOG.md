@@ -464,9 +464,9 @@ fixed.
 
 High:
 
-- [#14](https://github.com/holukas/dataflow/issues/14) (rest) Units missing in `units.yaml`: decide
-  after a scan run with the new units report whether such variables are skipped; then fix
-  `units.yaml` and clean up the existing `-not-defined-` series in the database
+- [#14](https://github.com/holukas/dataflow/issues/14) (rest) Units missing in `units.yaml`: such
+  variables stay uploaded as `-not-defined-` (decided); add the missing units to `units.yaml`
+  (scan reports `3-1`/`3-2`) and replace the existing `-not-defined-` series in the database
 
 Medium:
 
