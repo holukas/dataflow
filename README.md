@@ -324,9 +324,12 @@ without a folder. It refuses filegroups whose filetypes write another `filegroup
 upload fails after the delete, the range has a gap until the call is run again.
 
 To see what is in the database (read only, Flux): series, points, first and last time per
-filegroup, e.g. `uv run python -m dataflow.local_run.check_db ch-aws --bucket a -y 2026 -m 3`.
-`--write-marker <filegroups>` (bucket `a` only) writes one marker point per filegroup, which an
-upload with `--replace` of that range must delete.
+site and filegroup tag, e.g. `uv run python -m dataflow.local_run.check_db ch-aws --bucket a -y 2026 -m 3`
+(`-y` also `2020-` or `all`). In a site bucket it shows all data, also with another or no site or
+filegroup tag, and says whether a `--replace` deletes it. A second table lists the series per
+`config_filetype` tag and whether that filetype is still in the configs (if not: left from an
+older upload). `--write-marker <filegroups>` (bucket `a` only) writes one marker point per
+filegroup, which an upload with `--replace` of that range must delete.
 
 Testing `--replace` (one month, test bucket):
 
