@@ -449,6 +449,7 @@ Local tests:
 - `--replace` first deletes per filegroup the whole range of the call (all data, from a year on, or the given years or month in UTC) and lists the deletes in report `0-3` (`dataflow.local_run.batch_db`).
 - `dataflow.local_run.check_db`: series, points, first and last time per filegroup in a bucket, and a marker point to test `--replace`.
 - `check_db` also shows data a `--replace` does not delete (other or no site or filegroup tag) and series of filetypes no longer in the configs, and takes `-y 2020-` or `-y all`.
+- The job lines and the HTML page of a scan show the database check of uploads (report `4-1`).
 - `dataflow.local_run.report_html`: one offline HTML page per run folder with all reports and the log, navigation, filter, sort and copy buttons.
 - The page explains in a `check` column why a row needs a look, and copies new variables as a `data_vars` draft with `measurement: XXX`.
 - New `DataFlow` arguments, not on the CLI: `dir_out` (the run folder), `scan_only` (read no file) and `detect_freq=False` (dry runs only).
