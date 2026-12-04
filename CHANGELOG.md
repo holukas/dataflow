@@ -455,6 +455,21 @@ Local tests:
 - New `DataFlow` arguments, not on the CLI: `dir_out` (the run folder), `scan_only` (read no file) and `detect_freq=False` (dry runs only).
 - `out_dataflow` in `dirs.yaml` (configs) is now the tests folder for all local runs.
 
+### `can_be_used_by_filescanner` removed, `-IGNORE` is the only switch
+
+([#48](https://github.com/holukas/dataflow/issues/48)) The setting had no effect since 2023: all
+filetypes with `can_be_used_by_filescanner: false` (the 10 METEOSCREENINGTOOL filetypes and
+`FRU13-RAW-PRESS-201812121219-CSV-1MIN`) were uploaded. Which filegroups are uploaded automatically
+is decided by the cron jobs, so the setting is not needed.
+
+- Removed from dataflow and from all filetype configs; the config check now reports it as an
+  unknown setting. A filetype is switched off by the suffix `-IGNORE` in its name.
+- The log messages for ignored files name the `-IGNORE` suffix (before: the setting).
+- Configs: the METEOSCREENINGTOOL filetypes stay in use (uploaded on demand);
+  `FRU13-RAW-PRESS-201812121219-CSV-1MIN` is now `...-IGNORE` (pressure from the eddy covariance
+  files, not needed).
+- All 166 filetype configs load with the same settings and order as before.
+
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
 A read-only audit of commit `19c24d5` found the following problems. Each one has a GitHub issue
@@ -467,11 +482,6 @@ High:
 - [#14](https://github.com/holukas/dataflow/issues/14) (rest) Units missing in `units.yaml`: such
   variables stay uploaded as `-not-defined-` (decided); add the missing units to `units.yaml`
   (scan reports `3-1`/`3-2`) and replace the existing `-not-defined-` series in the database
-
-Medium:
-
-- [#48](https://github.com/holukas/dataflow/issues/48) `can_be_used_by_filescanner` has no effect:
-  filetypes set to `false` are still uploaded (needs a decision)
 
 Low:
 

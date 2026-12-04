@@ -37,7 +37,9 @@ FILETYPE_REQUIRED = ('filetype_id', 'filetype_dateparser', 'filetype_valid_from'
                      'data_timestamp_timezone_offset_to_utc_hours')
 # Optional with a default: the value that switches the setting off. Used only when the key
 # is missing (all filetype configs of Dec 2026 set all of them).
-FILETYPE_DEFAULTS = {'can_be_used_by_filescanner': True, 'filetype_priority': 0, 'filetype_gzip': False,
+# 'can_be_used_by_filescanner' was removed (issue #48): it had no effect since 2023, a filetype is
+# switched off by the suffix '-IGNORE' in its name. The check reports it as an unknown setting.
+FILETYPE_DEFAULTS = {'filetype_priority': 0, 'filetype_gzip': False,
                      'data_skiprows': False, 'data_build_timestamp': False, 'data_encoding': 'utf-8',
                      'data_special_format': False, 'data_vars_parse_pos_indices': False,
                      'data_keep_good_rows': False, 'data_remove_bad_rows': False}

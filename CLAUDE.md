@@ -117,7 +117,10 @@ naming pattern, e.g. `DAV10-RAW-PA-202112020000-TOA5-DAT-10S`) defines how to re
 kind of file:
 - recognition: `filetype_id` (fnmatch pattern(s)), `filetype_dateparser` (strptime pattern(s), or
   `get_from_filepath`, or `false` to use file mtime), `filetype_valid_from`/`filetype_valid_to`
-  (date range the filetype applies to), `can_be_used_by_filescanner`. A strptime pattern is parsed
+  (date range the filetype applies to). A filetype whose name ends in `-IGNORE` is found but not
+  read or uploaded (the only switch; `can_be_used_by_filescanner` was removed in #48, the config
+  check reports it as unknown). Which filegroups are uploaded automatically is decided by the cron
+  jobs on gl-calcs, not by the configs. A strptime pattern is parsed
   from the **start** of the filename, only the first `filedate_length(pattern)` characters (the
   length of a date written with the pattern, `funcs.py`), so the filename can go on after the date
   part (e.g. `Davos10Min-%Y%m%d-`). Hence only fixed-width directives are allowed, each at most once:
@@ -145,8 +148,7 @@ keys consumed. The allowed keys are listed in `filetypereader/funcs.py` (`FILETY
 checks every filetype of the folder when loading (missing, unknown/misspelled keys, wrong
 values, the same filetype name twice) and raises `ConfigError` with all problems, which stops the
 run with exit code 1 before any file is read. **A new config key must be added to these lists.**
-Missing optional keys get the value from `FILETYPE_DEFAULTS`. Note: `can_be_used_by_filescanner`
-is not read by the code; a filetype is ignored when its name ends in `-IGNORE`.
+Missing optional keys get the value from `FILETYPE_DEFAULTS`.
 
 ## Architecture / data flow
 

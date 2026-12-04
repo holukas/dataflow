@@ -717,8 +717,7 @@ class DataFlow:
         # Check if filetype is allowed for varscanner, if not then continue with next file
         ok = self._check_filetype_allowed(config_filetype=config_filetype)
         if not ok:
-            self._skip_file(tag, f"filetype {config_filetype} is ignored "
-                                 f"(can_be_used_by_filescanner: false)")
+            self._skip_file(tag, f"filetype {config_filetype} is ignored (name ends in -IGNORE)")
             return
 
         # Skip files w/ filesize zero
@@ -1732,9 +1731,10 @@ class DataFlow:
             return True
 
     def _check_filetype_allowed(self, config_filetype) -> bool:
-        """Check if filetype is allowed for varscanner."""
+        """Check if filetype is allowed for varscanner: a filetype is ignored when its name ends
+        in '-IGNORE' (the only switch since issue #48)."""
         if str(config_filetype).endswith('-IGNORE'):
-            self.log.debug(f"Ignoring filetype {config_filetype}: can_be_used_by_filescanner is false.")
+            self.log.debug(f"Ignoring filetype {config_filetype}: name ends in -IGNORE.")
             return False
         else:
             return True
