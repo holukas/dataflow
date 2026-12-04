@@ -292,25 +292,54 @@ writing to the database. Run it from the repo root, with network access to the d
 | `-m` | Month (with one year) |
 | `-p` | Jobs at the same time, 4 to 8 is useful (the network share is the limit) |
 | `--files-only` | Only scan for files and filetypes, read no file |
-| `--nrows` | Data rows read per file (default 50, `0` = all rows) |
+| `--nrows` | Data rows read (and uploaded) per file: default 50 for dry runs, all for uploads, `0` = all. `--test-upload --nrows 50` uploads only the first 50 rows of each file (quick test). Not with `--upload --replace` |
 | `--dirconf` | Configs folder (default `F:\dev\poet\configs`) |
 | `--upload` | Upload to the bucket of the site (`<site>_<datatype>`), all rows, time resolution detected (the same as a normal run) |
 | `--test-upload` | Upload to the test bucket `a` |
-| `--replace` | With `--upload`/`--test-upload` and `-y`: before uploading, delete the data of each job (tags `site` and `filegroup`, its year or month in UTC) |
+| `--replace` | With `--upload`/`--test-upload`: before uploading, delete per filegroup (tags `site` and `filegroup`) the whole range of the call: all data without `-y` or with `-y all`, everything from 2020 on with `-y 2020-`, else the given years or month (UTC) |
 | `--yes` | Upload without asking (otherwise the script asks for `yes`) |
 
+To scan another site, change the first argument (`ch-dav`, `ch-cha`, `ch-lae`, ...). `all` runs
+every site in one call: the call folder is then `runs/all/<datatype>/...` and the job folders are
+`<site>_<filegroup>_<year>`. Site by site keeps the pages readable and lets you fix the configs of
+one site before the next.
+
+What the scan covers: only sites with a folder in `filegroups/raw` of the configs (and in
+`dirs.yaml`), and only filegroups with a configs folder. Server folders without one are not
+scanned, so their files do not show up as "without filetype". Sites in `dirs.yaml` without a
+configs folder (e.g. `ch-das`, `ch-las`, `ch-ls2`, the `_ino` sites) are left out of `all`.
+
 Uploads first check the database (connection, bucket, retention), then, with `--replace`,
-delete and only then read and upload files. Example, test bucket first:
+delete and only then read and upload files. `-p` runs upload jobs in parallel as well (each job
+has its own connection; 2 to 4 keeps the load on the database moderate). Example, test bucket first:
 
 ```
-uv run python -m dataflow.local_run.scan_files_vars ch-aws raw 10_meteo -y 2026 --test-upload --replace
+uv run python -m dataflow.local_run.scan_files_vars ch-aws raw 10_meteo -y 2026 -p 4 --test-upload --replace --nrows 50
 uv run python -m dataflow.local_run.scan_files_vars ch-aws raw --all-filegroups -y 2020- -p 2 --upload --replace
 ```
 
 `--replace` makes a re-upload repeatable: afterwards the bucket holds exactly what the current
-configs produce for these years (no old series with other tags, e.g. old units). It refuses
-filegroups whose filetypes write another `filegroup` tag. If the upload fails after the delete,
-the years have a gap until the call is run again.
+configs produce for this range (no old series with other tags, e.g. old units), also for years
+without a folder. It refuses filegroups whose filetypes write another `filegroup` tag. If the
+upload fails after the delete, the range has a gap until the call is run again.
+
+To see what is in the database (read only, Flux): series, points, first and last time per
+filegroup, e.g. `uv run python -m dataflow.local_run.check_db ch-aws --bucket a -y 2026 -m 3`.
+`--write-marker <filegroups>` (bucket `a` only) writes one marker point per filegroup, which an
+upload with `--replace` of that range must delete.
+
+Testing `--replace` (one month, test bucket):
+
+1. `scan_files_vars ch-aws raw --all-filegroups -y 2026 -m 3 -p 4 --test-upload --replace`
+2. `check_db ch-aws --bucket a -y 2026 -m 3`, then the same with `--write-marker <filegroups>`
+   (marker `present`)
+3. The upload of step 1 again
+4. `check_db ch-aws --bucket a -y 2026 -m 3`: marker `gone`, series, points, first and last time
+   as in step 2, report `0-3` of the second call lists the deletes as `deleted`
+
+The marker is in no file, so only the delete can remove it. `check_db` counts fewer points than
+the upload wrote: the first hour of local-time files (e.g. 1 March 00:00 CET = 28 February 23:00
+UTC) is outside the UTC month. It is not deleted, the upload overwrites it.
 
 Output, one folder per call (`out_dataflow` from `dirs.yaml`):
 

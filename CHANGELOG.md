@@ -450,6 +450,9 @@ Reports of a run (folder and names as before):
   `data_vars` is a whitelist, so only `not in config` and `units_missing` count as 'to check';
   `not in files`, `in some files`, `no data` and `units_note` are information.
 - `3-2_*_units_missing.csv` (was `3-4`): units not in `units.yaml`, one row per unit.
+- A run stopped with Ctrl+C (or another interrupt) ends with exit code 1 and logs it; before, it
+  logged exit code 0. Points that were sent but not confirmed by the database always give exit
+  code 2, also when the check after closing the connection did not run.
 - Removed `3-3` (variables not in the config) and `3-5` (units not in `units.yaml`, per variable):
   both are rows and columns of `3-1`. `dataflow.local_run.units_report` now reads `3-1`.
 - Reports of a run now: `0-0` log, `0-1` HTML page (local tests), `1-0` files, `1-1` filetypes,
@@ -471,10 +474,16 @@ Local tests:
   up over the years, the others stacked, a jobs table with links, the console lines of all jobs)
   and one HTML page, and one folder per job inside it, `<filegroup>_<year>/`. The console shows one
   line per job and the combined lists once. `--upload` / `--test-upload` upload with the same layout (all rows,
-  time resolution detected, a confirmation unless `--yes`), after a check of the database
-  (connection, bucket, retention). `--replace` first deletes the data of each job in the bucket
-  (tags `site` and `filegroup`, the year or month in UTC, `dataflow.local_run.batch_db`) and lists
-  the deletes in report `0-3`.
+  time resolution detected, a confirmation unless `--yes`; `--nrows` uploads only the first rows of
+  each file, e.g. for a test upload, not with `--upload --replace`; `-p` runs uploads in parallel), after a check of the database
+  (connection, bucket, retention). `--replace` first deletes, per filegroup, the whole range of the
+  call in the bucket (tags `site` and `filegroup`; all data without `-y` or with `-y all`, from a
+  year on with `-y 2020-`, else the years or month in UTC, `dataflow.local_run.batch_db`) and
+  lists the deletes in report `0-3`. Jobs come from the configs: sites and filegroups without a
+  configs folder are not scanned.
+- `dataflow.local_run.check_db`: series, points, first and last time per filegroup of a site in a
+  bucket (Flux, read only), and a marker point to test `--replace` in the test bucket. The README
+  describes the test.
 - `dataflow.local_run.report_html`: one HTML page per run folder, `0-1_<run id>_report.html`, with
   all reports and the log, and a list of the variables not in the config (from `3-1`)
   (navigation, filter and sort, 'Only to check', copy buttons, the new

@@ -64,7 +64,8 @@ To check the server for files without filetype and variables not in the configs,
 `dataflow.local_run.scan_files_vars` runs one dry run (`ingest=False`) per site/filegroup (one site
 or `all` for raw, given or all filegroups; one job per filegroup and year, `-y 2020-` = year
 folders on the server from 2020 on, `-p` jobs in parallel; reads the first 50 rows of each file, `--nrows`;
-`--files-only` reads no file). Output: one folder per call,
+`--files-only` reads no file; jobs come from the configs, so server folders of sites or
+filegroups without a configs folder are not scanned). Output: one folder per call,
 `<out_dataflow>/runs/<site>/<datatype>/DF-<date-time>_<years>_<mode>/` (mode `files-only` or
 `dry-run`, the same layout is meant for full uploads later), with the combined reports of all jobs
 (`dataflow.local_run.scan_combine`: `1-1`/`1-2`/`3-1`/`3-2` added up over years, the others
@@ -74,8 +75,9 @@ argument `dir_out`), with the log, the reports and the page of that job
 (`dataflow.local_run.report_html`, also callable on existing run folders: all reports and the log,
 navigation, filter/sort, copy buttons). Report `3-0` is only in the job folders. `--upload`/`--test-upload` run the same jobs as uploads (all rows,
 `detect_freq=True`, confirmation unless `--yes`), after `batch_db.prepare_upload` checked the
-database; `--replace` deletes per job before (predicate `site="<SITE>" AND filegroup="<fg>"`, its
-year/month in UTC, report `0-3`), refused when a filetype writes another `filegroup` tag. All local test output goes to
+database; `--replace` deletes per filegroup before (predicate `site="<SITE>" AND filegroup="<fg>"`, the whole
+range of the call: all data without `-y`/with `-y all`, from a year on with `-y 2020-`, else the years
+or month in UTC, `batch_db.delete_ranges`, report `0-3`), refused when a filetype writes another `filegroup` tag. All local test output goes to
 `F:\Sync\luhk_work\dev-data\poet-data\dataflow-data\tests` (`out_dataflow` in `dirs.yaml`).
 `dir_out` (the run folder itself), `scan_only` (scan and write reports `1-*`, read no file) and
 `detect_freq=False` (skip the time resolution detection, dry runs only) are `DataFlow` arguments
