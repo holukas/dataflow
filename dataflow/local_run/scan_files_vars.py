@@ -260,13 +260,16 @@ def main():
     parser.add_argument('-l', '--filelimit', type=int, default=0,
                         help="Stop the file scan after this many files, 0 means no limit")
     parser.add_argument('--nrows', type=int, default=None,
-                        help="Data rows read per file in dry runs, 0 means all rows (default 50; uploads read all)")
+                        help="Data rows read (and uploaded) per file, 0 means all rows. Default: 50 for dry runs, "
+                             "all for uploads. E.g. --test-upload --nrows 50 for a quick test upload. Not with "
+                             "--upload --replace")
     parser.add_argument('--upload', action='store_true',
                         help="Upload to the bucket of the site (<site>_<datatype>): all rows, time resolution detected")
     parser.add_argument('--test-upload', action='store_true', help="Upload to the test bucket 'a'")
     parser.add_argument('--replace', action='store_true',
-                        help="With --upload or --test-upload: before uploading, delete the data of each job in the "
-                             "bucket (tags site and filegroup, the year of the job in UTC). Needs -y")
+                        help="With --upload or --test-upload: before uploading, delete per filegroup the data of the "
+                             "whole range of the call in the bucket (tags site and filegroup): all data without -y or "
+                             "with -y all, from a year on with -y 2020-, else the years (UTC)")
     parser.add_argument('--yes', action='store_true', help="Upload without asking for confirmation")
     parser.add_argument('-p', '--processes', type=int, default=1,
                         help="Jobs run at the same time (console lines of parallel jobs mix)")
@@ -289,12 +292,12 @@ def main():
         parser.error("give --upload or --test-upload, not both")
     if uploading and args.files_only:
         parser.error("--files-only reads no file, it cannot upload")
-    if uploading and args.nrows is not None:
-        parser.error("uploads read all rows, --nrows only works for dry runs")
+    if args.upload and args.replace and args.nrows:
+        # Would delete whole years and upload only the first rows of each file
+        parser.error("--upload --replace uploads all rows, --nrows only works without --replace "
+                     "(or with --test-upload)")
     if args.replace and not uploading:
         parser.error("--replace needs --upload or --test-upload")
-    if args.replace and years is None:
-        parser.error("--replace needs years (-y), it deletes the data of each year")
 
     logger.prepare_console_streams()
     dirconf = Path(args.dirconf)
@@ -317,7 +320,7 @@ def main():
                              scan_only=args.files_only, ingest=uploading, testupload=args.test_upload,
                              # Dry runs: first rows only, no time resolution detection (faster). Uploads:
                              # all rows, detection, the same as a normal run (stable 'freq' tag)
-                             nrows=None if uploading else ((50 if args.nrows is None else args.nrows) or None),
+                             nrows=(args.nrows if args.nrows is not None else (None if uploading else 50)) or None,
                              detect_freq=uploading))
 
     # Output: one folder for this call, one folder per job inside it
@@ -333,7 +336,8 @@ def main():
     buckets = sorted({bucket_of(j) for j in jobs})
     if uploading:
         mode = f"{'TEST UPLOAD' if args.test_upload else 'UPLOAD'} to bucket {', '.join(buckets)}" \
-               + (", REPLACE: the data of each job is deleted first" if args.replace else "")
+               + (", REPLACE: the data of the filegroups in this range is deleted first" if args.replace else "") \
+               + (f", ONLY the first {args.nrows} rows of each file" if args.nrows else "")
     else:
         mode = "FILES ONLY, no file is read" if args.files_only else "DRY RUN, nothing is written to the database"
     if years is None:
@@ -359,13 +363,15 @@ def main():
     # Uploads: confirmation, database check and (--replace) deletes, before any file is read
     if uploading:
         try:
-            deletes = plan_deletes(jobs, dirconf) if args.replace else []
+            deletes = plan_deletes(jobs, dirconf, years, args.month) if args.replace else []
         except RunError as e:
             print(f"ERROR: {e}", file=sys.stderr)
             sys.exit(EXIT_CANNOT_RUN)
         for d in deletes:
-            print(f"  will delete  {d['bucket']}  {d['predicate']}  {d['start']:%Y-%m-%d %H:%M} .. "
-                  f"{d['stop']:%Y-%m-%d %H:%M} UTC")
+            when = "ALL DATA" if d['start'].year <= 1970 else (
+                f"from {d['start']:%Y-%m-%d %H:%M} UTC on" if d['stop'].year >= 2099 else
+                f"{d['start']:%Y-%m-%d %H:%M} .. {d['stop']:%Y-%m-%d %H:%M} UTC")
+            print(f"  will delete  {d['bucket']}  {d['predicate']}  {when}")
         if not args.yes:
             if not sys.stdin.isatty():
                 print("ERROR: uploads need a confirmation, run in a terminal or add --yes", file=sys.stderr)
@@ -387,11 +393,21 @@ def main():
                 pd.DataFrame(deletes, columns=DELETE_COLS).to_csv(folder / f"0-3_{folder.name}_deleted.csv",
                                                                   index=False)
 
-    if args.processes > 1:
-        with multiprocessing.Pool(processes=args.processes) as pool:
-            results = pool.map(run_job, jobs, chunksize=1)
-    else:
-        results = [run_job(j) for j in jobs]
+    try:
+        if args.processes > 1:
+            with multiprocessing.Pool(processes=args.processes) as pool:
+                results = pool.map(run_job, jobs, chunksize=1)
+        else:
+            results = [run_job(j) for j in jobs]
+    except KeyboardInterrupt:
+        # Ctrl+C: stop here, no combined output. After --replace, the deleted years are only
+        # partly uploaded until the call is run again.
+        print(f"\nINTERRUPTED: the jobs did not finish, no combined output. Job folders: {folder}"
+              + ("\nThe data of the deleted years is incomplete in the database: run the same call again."
+                 if uploading and args.replace else
+                 "\nUploads are incomplete: run the same call again." if uploading else ""),
+              file=sys.stderr)
+        sys.exit(EXIT_CANNOT_RUN)
 
     # One HTML page per run folder, a failing page does not fail the scan
     for res in results:

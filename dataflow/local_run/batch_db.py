@@ -3,15 +3,17 @@
 Before any file is read:
 - check: the database answers, each bucket exists, and its retention keeps the oldest
   data of the upload (older points would be rejected with HTTP 422);
-- --replace: delete the data of each job in its bucket: the tags site and filegroup of the
-  job, the calendar year (or month) of the job in UTC. Afterwards the upload writes exactly
-  what the current configs produce, without old series (e.g. with other units) or old points.
+- --replace: delete, per filegroup, the data of the whole range of the call in its bucket
+  (tags site and filegroup): the full filegroup without -y or with '-y all', everything from
+  a year on with '-y 2020-', else the requested years (or month), in UTC. Afterwards the
+  bucket holds exactly what the current configs produce from the files of that range, without
+  old series (e.g. with other units) or old points; also years without a folder are cleared.
 
 InfluxDB 2 deletes by time range and a predicate on tags (not by field, no OR). The
 filegroup tag of the data is 'filegroup' of the filetype configs; --replace refuses a
 filegroup whose filetypes have another 'filegroup' value, so the delete cannot hit data of
-another filegroup. Points of a file that lie outside the year in UTC (e.g. the first hour of
-a 2026 file in UTC+1 is 2025-12-31 23:00 UTC) are not deleted, the upload overwrites them.
+another filegroup. With a start year, points of a file before it in UTC (e.g. the first hour
+of a 2020 file in UTC+1 is 2019-12-31 23:00 UTC) are not deleted, the upload overwrites them.
 """
 import datetime as dt
 from pathlib import Path
@@ -40,15 +42,45 @@ def _period_utc(year: int, month: int = None) -> tuple[dt.datetime, dt.datetime]
     return start, nxt - dt.timedelta(seconds=1)
 
 
-def plan_deletes(jobs: list, dirconf: Path) -> list[dict]:
-    """One delete per job: bucket, predicate (site and filegroup tags), start and stop in UTC
+# Time range of 'all data': InfluxDB stores 1677 to 2262, data of a logger is far inside this
+_ALL_START = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+_ALL_STOP = dt.datetime(2100, 1, 1, tzinfo=dt.timezone.utc) - dt.timedelta(seconds=1)
 
-    Raises RunError if a job has no year, or its filetypes write another filegroup tag.
+
+def delete_ranges(years, month: int = None) -> list[tuple[dt.datetime, dt.datetime]]:
+    """Time ranges (UTC) to delete for the years of a call (see scan_files_vars.parse_years):
+    None or ('from', 0): all data; ('from', year): from that year on; a list of years:
+    consecutive years as one range; with a month (one year): that month"""
+    if years is None or (isinstance(years, tuple) and not years[1]):
+        return [(_ALL_START, _ALL_STOP)]
+    if isinstance(years, tuple):
+        return [(_period_utc(years[1])[0], _ALL_STOP)]
+    if month:
+        return [_period_utc(int(years[0]), month)]
+    ranges, years = [], sorted(int(y) for y in years)
+    first = prev = years[0]
+    for y in years[1:] + [None]:
+        if y is not None and y == prev + 1:
+            prev = y
+            continue
+        ranges.append((_period_utc(first)[0], _period_utc(prev)[1]))
+        if y is not None:
+            first = prev = y
+    return ranges
+
+
+def plan_deletes(jobs: list, dirconf: Path, years, month: int = None) -> list[dict]:
+    """Deletes per filegroup of the call (not per job): bucket, predicate (site and filegroup tags),
+    start and stop in UTC, for the whole range of the call (delete_ranges)
+
+    Raises RunError if the filetypes of a filegroup write another filegroup tag.
     """
-    deletes = []
+    deletes, seen = [], set()
     for j in jobs:
-        if not j.get('year'):
-            raise RunError(f"--replace needs years (-y): {j['site']} {j['filegroup']} has no year")
+        key = (bucket_of(j), j['site'], j['datatype'], j['filegroup'])
+        if key in seen:
+            continue
+        seen.add(key)
         root = Path(dirconf) / 'filegroups' / j['datatype']
         folder = root / j['site'] / j['filegroup'] if j['datatype'] == 'raw' else root / j['filegroup']
         tags = {conf.get('filegroup') for conf in get_conf_filetypes(folder=folder).values()}
@@ -56,9 +88,9 @@ def plan_deletes(jobs: list, dirconf: Path) -> list[dict]:
             raise RunError(f"--replace is not possible for {j['site']} {j['filegroup']}: its filetypes write the "
                            f"filegroup tags {sorted(map(str, tags))}, a delete by filegroup could hit other data. "
                            f"Fix 'filegroup' in the filetype configs of {folder}")
-        start, stop = _period_utc(int(j['year']), j.get('month'))
-        deletes.append(dict(bucket=bucket_of(j), predicate=f'site="{j["site"].upper()}" AND filegroup="{j["filegroup"]}"',
-                            start=start, stop=stop, status='planned'))
+        for start, stop in delete_ranges(years, month):
+            deletes.append(dict(bucket=key[0], predicate=f'site="{j["site"].upper()}" AND filegroup="{j["filegroup"]}"',
+                                start=start, stop=stop, status='planned'))
     return deletes
 
 
