@@ -57,6 +57,8 @@ def get_args():
     parser.add_argument('--test-upload', action='store_true',
                         help="Upload to the test bucket 'a' instead of the bucket of the site "
                              "(<site>_<datatype>).")
+    parser.add_argument('--batch-size', type=int, default=50_000,
+                        help="Points per write request to the database (uploads only).")
 
     args = parser.parse_args()
     return args

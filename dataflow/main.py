@@ -93,6 +93,18 @@ EXIT_PARTIAL = 2  # Run finished, but files failed or database writes failed
 # bucket, server error) also affect all following writes, so the run stops uploading.
 _FILE_SPECIFIC_WRITE_ERRORS = (400, 413, 422)
 
+# Reading is faster than writing, so the queue of the batching write api grows. Before each
+# write, the run waits while more points than this are not yet confirmed by the database, so
+# the queue at the end is small and close() (max_close_wait) can write it in time. Without the
+# wait, uploads of millions of points lost the end of the queue when closing.
+_MAX_UNCONFIRMED_POINTS = 500_000
+# Points per write request of the batching write api (DataFlow argument batch_size, CLI --batch-size).
+# Fewer, larger requests write faster than the former 5_000 (test upload of one month: about a quarter faster).
+BATCH_SIZE_DEFAULT = 50_000
+# Stop waiting (and uploading) when no batch was confirmed or failed for this long (s). A batch
+# that hangs ends after its retries (timeout 60 s, 5 retries, up to 30 s apart): about 9 min.
+_MAX_WRITE_STALL = 900
+
 
 class RunError(Exception):
     """The run cannot start, e.g. a config or a folder is missing"""
@@ -398,7 +410,8 @@ class DataFlow:
             ingest: bool = True,
             scan_only: bool = False,
             detect_freq: bool = True,
-            dir_out: str = None
+            dir_out: str = None,
+            batch_size: int = BATCH_SIZE_DEFAULT
     ):
         """Runs the whole job
 
@@ -409,7 +422,12 @@ class DataFlow:
         - detect_freq: False skips the detection of the time resolution of each file (faster);
           the 'freq' tag is then 'data_raw_freq' of the config. Only for dry runs (ingest=False),
           an upload with other 'freq' tags than a normal run would create second series.
+
+        Also on the CLI (--batch-size):
+        - batch_size: points per write request to the database (uploads only).
         """
+        if not isinstance(batch_size, int) or batch_size < 1:
+            raise RunError(f"batch_size must be a whole number of 1 or more, not {batch_size!r}")
         if ingest and not detect_freq:
             raise RunError("detect_freq=False only works for dry runs (ingest=False): the 'freq' tag "
                            "would differ from normal runs and create second series in the database")
@@ -430,6 +448,7 @@ class DataFlow:
         self.scan_only = scan_only
         self.detect_freq = detect_freq
         self.dir_out = dir_out
+        self.batch_size = batch_size
         self.t_start = time.perf_counter()
         self.started = dt.datetime.now()
 
@@ -479,7 +498,7 @@ class DataFlow:
         # Database writes, filled by the write callbacks (they run in a background thread)
         self._write_lock = threading.Lock()
         self.writes = dict(points_sent=0, points_ok=0, points_failed=0, batches_failed=0,
-                           errors=[], stop_uploads=False)
+                           errors=[], stop_uploads=False, wait_s=0.0)
 
         self.exit_code = EXIT_OK  # Set at the end of run(), returned by the CLI
         self.run()
@@ -759,7 +778,7 @@ class DataFlow:
         https://influxdb-client.readthedocs.io/en/stable/usage.html#batching
         """
         return self.client.write_api(
-            write_options=WriteOptions(batch_size=5_000,  # the number of data point to collect in a batch
+            write_options=WriteOptions(batch_size=self.batch_size,  # points per write request
                                        flush_interval=1_000,
                                        # the number of milliseconds before the batch is written
                                        jitter_interval=0,
@@ -782,6 +801,38 @@ class DataFlow:
             return 0
         newline = b'\n' if isinstance(data, bytes) else '\n'
         return data.count(newline) + 1
+
+    def _unconfirmed(self) -> int:
+        with self._write_lock:
+            w = self.writes
+            return w['points_sent'] - w['points_ok'] - w['points_failed']
+
+    def _wait_for_writes(self) -> None:
+        """Wait while more than _MAX_UNCONFIRMED_POINTS points are not yet confirmed
+
+        Keeps the queue of the write api small, so close() at the end of the run only has a
+        few seconds of writes left. If nothing is confirmed or failed for _MAX_WRITE_STALL
+        seconds, uploads stop (like after a failed write that is not file-specific).
+        """
+        if self._unconfirmed() <= _MAX_UNCONFIRMED_POINTS:
+            return
+        t0 = last_change = time.monotonic()
+        last = self._unconfirmed()
+        while (n := self._unconfirmed()) > _MAX_UNCONFIRMED_POINTS and not self.writes['stop_uploads']:
+            now = time.monotonic()
+            if n != last:
+                last, last_change = n, now
+            elif now - last_change > _MAX_WRITE_STALL:
+                with self._write_lock:
+                    self.writes['stop_uploads'] = True
+                    if len(self.writes['errors']) < 20:
+                        self.writes['errors'].append(f"no write confirmed for {_MAX_WRITE_STALL} s")
+                self.log.error(f"Database: no write confirmed for {_MAX_WRITE_STALL} s "
+                               f"({n} points waiting), uploads stop.")
+                break
+            time.sleep(0.1)
+        with self._write_lock:
+            self.writes['wait_s'] += time.monotonic() - t0
 
     def _on_write_success(self, conf: tuple, data) -> None:
         """Callback of the write api: a batch was written"""
@@ -832,7 +883,8 @@ class DataFlow:
             sent, ok, failed = self.writes['points_sent'], self.writes['points_ok'], self.writes['points_failed']
         unconfirmed = sent - ok - failed
         self.log.debug(f"Database: {sent} points sent, {ok} written, {failed} failed"
-                       + (f", {unconfirmed} not confirmed" if unconfirmed else ""))
+                       + (f", {unconfirmed} not confirmed" if unconfirmed else "")
+                       + f"; reading waited {self.writes['wait_s']:.0f} s for the database")
         if unconfirmed > 0:
             with self._write_lock:
                 self.writes['points_failed'] += unconfirmed
@@ -1181,6 +1233,7 @@ class DataFlow:
                         # The batching write api sends each line as one item; the callbacks
                         # count lines (_count_points) to check later that all were written.
                         if lines:
+                            self._wait_for_writes()
                             with self._write_lock:
                                 self.writes['points_sent'] += len(lines)
                             write_api.write(newvar['db_bucket'], record=lines, write_precision='s')
@@ -2034,7 +2087,7 @@ class DataFlow:
                        f"filegroup={self.filegroup} dirconf={self.dirconf} year={self.year} month={self.month} "
                        f"filelimit={self.filelimit} newestfiles={self.newestfiles} nrows={self.nrows} "
                        f"testupload={self.testupload} ingest={self.ingest} "
-                       f"scan_only={self.scan_only} detect_freq={self.detect_freq}")
+                       f"scan_only={self.scan_only} detect_freq={self.detect_freq} batch_size={self.batch_size}")
         self._log_filetype_overview()
 
     def _log_filetype_overview(self):
@@ -2149,7 +2202,8 @@ def main():
                             filelimit=args.filelimit,
                             newestfiles=args.newestfiles,
                             testupload=args.test_upload,
-                            ingest=not args.dry_run)
+                            ingest=not args.dry_run,
+                            batch_size=args.batch_size)
     except RunError as e:
         # Raised before the run log exists, so only on the console (stderr)
         print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} ERROR: dataflow {args.site} {args.datatype} "

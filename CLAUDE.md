@@ -33,9 +33,10 @@ Run the CLI (positional args, then options):
 
 ```bash
 # via the installed console script (pipx) — entry point is dataflow:main.main
-dataflow <site> <datatype> <access> <filegroup> <dirconf> [-y YEAR] [-m MONTH] [-l FILELIMIT] [-n NEWESTFILES] [--dry-run] [--test-upload]
+dataflow <site> <datatype> <access> <filegroup> <dirconf> [-y YEAR] [-m MONTH] [-l FILELIMIT] [-n NEWESTFILES] [--dry-run] [--test-upload] [--batch-size N]
 # --dry-run = ingest=False: full scan/read/reports, no database client, dbconf.yaml not read
 # --test-upload = testupload=True: upload to bucket 'a'
+# --batch-size = batch_size: points per write request (default BATCH_SIZE_DEFAULT, 50000)
 
 # or directly from source
 python ./dataflow/main.py ch-aws raw mount 10_meteo /home/holukas/source_code/configs -y 2023 -n 10
@@ -273,7 +274,10 @@ whole job). Stages:
   guarded by `self._write_lock`); after closing, the points written are compared with the points
   sent for the whole run (`_check_run_writes`; `flush()` is a no-op in influxdb-client, so a
   per-file check is not possible). A write error other than HTTP 400/413/422 sets
-  `writes['stop_uploads']` and the remaining files are not processed.
+  `writes['stop_uploads']` and the remaining files are not processed. Reading is faster than
+  writing: before each write, `_wait_for_writes` waits while more than `_MAX_UNCONFIRMED_POINTS`
+  points are unconfirmed (else the queue grew to minutes of writes and `close()` dropped its end
+  after `max_close_wait`); no confirmation for `_MAX_WRITE_STALL` s also sets `stop_uploads`.
 - **Per-variable loop performance**: collect report rows in lists (`_varscanner_rows`,
   `_filedata_details_rows`) and build the DataFrames once in `_store_info_csv`; never grow a
   DataFrame with `pd.concat` per row. Keep `multiply(gain)`/`add(offset)` even for 1/0: they make

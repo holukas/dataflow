@@ -57,6 +57,10 @@ always 0 (in `dataflow.main`, `dataflow.common.logger`, `dataflow.local_run.call
   and counted; the summary shows how many points were written and how many failed. Points that the
   write api dropped when closing (after `max_close_wait`) are counted as failed. Messages of the
   `influxdb_client` package go to the run log file instead of stderr.
+- **No more points lost when closing after large uploads**: reading waits while more than 500,000
+  points are not yet confirmed by the database, so the queue at the end is written within
+  `max_close_wait`. Uploads stop when nothing is confirmed for 15 min.
+- Uploads send 50,000 points per write request instead of 5,000 (faster), new option `--batch-size` (CLI and `scan_files_vars`).
 - **Uploads stop when the database cannot be reached** or rejects all writes (no connection, wrong
   token, missing bucket, server error): the remaining files are not processed (listed as "not
   processed", exit code 2). Before, each file waited minutes for retries. Write errors that concern

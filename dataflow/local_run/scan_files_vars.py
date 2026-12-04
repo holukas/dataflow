@@ -67,7 +67,7 @@ import pandas as pd
 
 from ..common import logger
 from ..filetypereader.funcs import read_configfile
-from ..main import DataFlow, RunError, EXIT_CANNOT_RUN, EXIT_OK
+from ..main import DataFlow, RunError, EXIT_CANNOT_RUN, EXIT_OK, BATCH_SIZE_DEFAULT
 from .report_html import build_report
 from .scan_combine import write_scan
 from .batch_db import bucket_of, plan_deletes, prepare_upload, DELETE_COLS
@@ -271,6 +271,8 @@ def main():
                              "whole range of the call in the bucket (tags site and filegroup): all data without -y or "
                              "with -y all, from a year on with -y 2020-, else the years (UTC)")
     parser.add_argument('--yes', action='store_true', help="Upload without asking for confirmation")
+    parser.add_argument('--batch-size', type=int, default=BATCH_SIZE_DEFAULT,
+                        help="Uploads: points per write request to the database")
     parser.add_argument('-p', '--processes', type=int, default=1,
                         help="Jobs run at the same time (console lines of parallel jobs mix)")
     args = parser.parse_args()
@@ -321,7 +323,7 @@ def main():
                              # Dry runs: first rows only, no time resolution detection (faster). Uploads:
                              # all rows, detection, the same as a normal run (stable 'freq' tag)
                              nrows=(args.nrows if args.nrows is not None else (None if uploading else 50)) or None,
-                             detect_freq=uploading))
+                             detect_freq=uploading, batch_size=args.batch_size))
 
     # Output: one folder for this call, one folder per job inside it
     #   <out_dataflow>/runs/<site>/<datatype>/DF-<date-time>_<years>_<mode>/<filegroup>_<year>/

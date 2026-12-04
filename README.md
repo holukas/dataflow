@@ -198,6 +198,8 @@ optional arguments:
   --dry-run             Scan and read all files and write all reports (e.g. 3-2_*_units_missing.csv), but write nothing to the
                         database. Does not connect to the database and does not need the database settings (dbconf.yaml).
   --test-upload         Upload to the test bucket 'a' instead of the bucket of the site (<site>_<datatype>).
+  --batch-size BATCH_SIZE
+                        Points per write request to the database (uploads only). (default: 50000)
 ```
 
 ### Test a run without uploading (`--dry-run`)
@@ -298,6 +300,7 @@ writing to the database. Run it from the repo root, with network access to the d
 | `--test-upload` | Upload to the test bucket `a` |
 | `--replace` | With `--upload`/`--test-upload`: before uploading, delete per filegroup (tags `site` and `filegroup`) the whole range of the call: all data without `-y` or with `-y all`, everything from 2020 on with `-y 2020-`, else the given years or month (UTC) |
 | `--yes` | Upload without asking (otherwise the script asks for `yes`) |
+| `--batch-size` | Uploads: points per write request to the database (default 50000), e.g. to compare upload times |
 
 To scan another site, change the first argument (`ch-dav`, `ch-cha`, `ch-lae`, ...). `all` runs
 every site in one call: the call folder is then `runs/all/<datatype>/...` and the job folders are

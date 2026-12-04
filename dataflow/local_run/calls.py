@@ -2,7 +2,7 @@ import argparse
 import sys
 
 from ..common import cli, logger
-from ..main import DataFlow, RunError, EXIT_CANNOT_RUN
+from ..main import DataFlow, RunError, EXIT_CANNOT_RUN, BATCH_SIZE_DEFAULT
 
 
 def run_dataflow(**kwargs) -> int:
@@ -21,7 +21,8 @@ def run_dataflow(**kwargs) -> int:
                             newestfiles=kwargs.newestfiles,
                             filelimit=kwargs.filelimit,
                             testupload=kwargs.testupload,
-                            ingest=kwargs.ingest)
+                            ingest=kwargs.ingest,
+                            batch_size=getattr(kwargs, 'batch_size', BATCH_SIZE_DEFAULT))
     except RunError as e:
         print(f"ERROR: dataflow {kwargs.site} {kwargs.datatype} {kwargs.filegroup} cannot run: {e}",
               file=sys.stderr)
