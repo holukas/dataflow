@@ -502,6 +502,13 @@ class DataFlow:
             crashed = True
             self.log.error(f"Run stopped by an unexpected error: {type(e).__name__}: {e}")
             self.log.debug(f"Traceback:\n{traceback.format_exc()}")
+        except BaseException as e:
+            # E.g. Ctrl+C (KeyboardInterrupt): not an 'Exception', so before the run ended with
+            # exit code 0. Log it, end with exit code 1, then let it stop the program.
+            crashed = True
+            self.log.error(f"Run interrupted ({type(e).__name__}): files not processed, database writes "
+                           f"may be incomplete.")
+            raise
         finally:
             self.exit_code = self._get_exit_code(crashed=crashed)
             self._store_failed_files_csv()
@@ -511,8 +518,11 @@ class DataFlow:
     def _get_exit_code(self, crashed: bool) -> int:
         if crashed:
             return EXIT_CANNOT_RUN
-        if self.stats['files_failed'] or self.stats['files_not_processed'] or self.writes['points_failed'] \
-                or self.unreadable:
+        w = self.writes
+        # Points sent but neither written nor failed (e.g. the check after closing did not run)
+        unconfirmed = w['points_sent'] - w['points_ok'] - w['points_failed']
+        if self.stats['files_failed'] or self.stats['files_not_processed'] or w['points_failed'] \
+                or unconfirmed > 0 or self.unreadable:
             return EXIT_PARTIAL
         return EXIT_OK
 
@@ -654,12 +664,15 @@ class DataFlow:
             # for batches that are still retrying, then drops them without a callback.
             if self.ingest and self.writes['points_sent']:
                 self.log.debug("Waiting for the remaining database writes ...")
-            if write_api is not None:
-                write_api.close()
-            if self.client is not None:
-                self.client.close()
-            if self.ingest:
-                self._check_run_writes()
+            # The write check also runs when closing is interrupted (e.g. a second Ctrl+C)
+            try:
+                if write_api is not None:
+                    write_api.close()
+                if self.client is not None:
+                    self.client.close()
+            finally:
+                if self.ingest:
+                    self._check_run_writes()
             for h in lib_handlers:
                 lib_logger.removeHandler(h)
             lib_logger.propagate = lib_propagate
