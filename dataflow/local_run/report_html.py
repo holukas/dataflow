@@ -74,6 +74,11 @@ SECTIONS = [
     dict(prefix='4-0', id='failed-files', group='check', title='Failed files', needs_read=True,
          text="Files that raised an error while they were read or checked. Details are in the log.",
          copy=['filepath', 'error'], empty="No file failed."),
+    dict(prefix='4-1', id='db-check', group='check', title='Database check after the upload', needs_read=True,
+         text="Uploads only: per series written, the points sent (different timestamps) and the points "
+              "the database holds between the first and last timestamp of the run. 'missing' > 0: "
+              "points are not in the database. The database can hold more (older uploads of the same series).",
+         copy=['measurement', 'field', 'raw_varname', 'missing'], empty="No database check (dry run or nothing written)."),
     dict(prefix='1-4', id='unreadable', group='check', title='Folders and files that could not be read',
          needs_read=False, text="Folders that could not be listed and files that could not be accessed. "
                                 "Files in these folders were not scanned.",

@@ -127,7 +127,7 @@ def _read_report(run_folder: str, pattern: str) -> pd.DataFrame:
 
 
 def _job_line(res: dict, files_only: bool) -> None:
-    """One console line per job, from its reports 1-0 and 3-1"""
+    """One console line per job, from its reports 1-0, 3-1 and 4-1"""
     tag = f"{res['site']} {res['filegroup']}" + (f" {res['year']}" if res.get('year') else "")
     if res['error']:
         print(f"  EXIT {res['exit_code']}  {tag}: {res['error']}")
@@ -138,8 +138,14 @@ def _job_line(res: dict, files_only: bool) -> None:
     n_no_ft = int((files['config_filetype'] == NOT_DEFINED).sum()) if n_files else 0
     n_new = int((cov['status'] == 'not in config').sum()) if not cov.empty else 0
     state = "ok    " if res['exit_code'] == EXIT_OK else f"EXIT {res['exit_code']}"
+    # Uploads: database check (report 4-1)
+    chk = _read_report(res['run_folder'], '4-1_*_db_check.csv')
+    db = ""
+    if not chk.empty:
+        missing = int(pd.to_numeric(chk['missing']).sum())
+        db = f", database: {'all points found' if not missing else f'{missing} points MISSING'}"
     print(f"  {state}  {tag}: {n_files} files, {n_no_ft} without filetype"
-          + ("" if files_only else f", {n_new} vars not in config"))
+          + ("" if files_only else f", {n_new} vars not in config") + db)
 
 
 def _print_details(folder: str, files_only: bool, n_max: int = 40) -> None:

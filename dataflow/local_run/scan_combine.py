@@ -9,7 +9,7 @@ reports and the page of the call into the call folder:
         0-0_<scan id>.log                     the console lines (INFO and higher) of all jobs
         0-1_<scan id>_report.html             one page for the whole scan
         0-2_<scan id>_jobs.csv                one row per job: exit code, counts, link to its page
-        1-0, 1-3, 1-4, 2-0, 4-0               the rows of all jobs, with site, filegroup, year
+        1-0, 1-3, 1-4, 2-0, 4-0, 4-1          the rows of all jobs, with site, filegroup, year
         1-1_<scan id>_filescanner_filetypes   one row per filetype, files of all years added up
         1-2_<scan id>_..._not_defined         one row per name pattern, all years added up
         3-1_<scan id>_..._coverage            one row per variable and filetype, all years added
@@ -42,7 +42,7 @@ NOT_DEFINED = '-not-defined-'
 
 # Reports that are combined by adding the rows of all jobs
 _STACKED = [('1-0', 'filescanner'), ('1-3', 'filescanner_skipped'), ('1-4', 'filescanner_unreadable'),
-            ('2-0', 'filedata_details'), ('4-0', 'failed_files')]
+            ('2-0', 'filedata_details'), ('4-0', 'failed_files'), ('4-1', 'db_check')]
 
 
 def _job_report(res: dict, prefix: str) -> pd.DataFrame:
