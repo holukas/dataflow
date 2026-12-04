@@ -421,77 +421,31 @@ filename. This was right only for formats with exactly one `%Y` (4 digits for 2 
 
 ### What is defined and what not: new reports, scan script and HTML page for local tests
 
-Report `3-3` had one row per variable and file, without the filename, and ten columns that only
-said `-not-greenlit-`. Variables without data were not listed, and nothing showed the variables of
-the config that are missing in the files (in `dataflow.main`, `dataflow.filescanner.filescanner`,
-`dataflow.common.unitsreport`, new `dataflow.local_run.scan_files_vars` and
-`dataflow.local_run.report_html`).
+Reports of a run:
 
-Reports of a run (folder and names as before):
-
-- `1-0_*_filescanner.csv`: new column `no_filetype_reason`: no `filetype_id` matches the name, or
-  the filetypes whose `filetype_id` matches and why they do not fit (filedate outside the valid
-  range, no filedate from the format, not in a `Level-0` folder).
-- `1-1_*_filescanner_filetypes.csv` (was: files with filetype, which are in `1-0`): every filetype
-  of the config with the number of files it matched and a status (`ok`, `no files`, `not valid in
-  period`, `ignored`).
-- `1-2_*_filescanner_filetype_not_defined.csv`: files without filetype, one row per name pattern
-  (every digit as `#`) with number of files, reason, first and last mtime, folders and an example
-  file, to write the `filetype_id` of a new filetype. The files themselves are in `1-0`.
-- `1-3_*_filescanner_skipped.csv` (was: files of ignored filetypes, which are in `1-0`): files
-  skipped because of their extension or name, with the reason.
-- `3-0`: two new columns, `filename` and `n_values`.
-- `3-1_*_varscanner_vars_coverage.csv` (was: unique variable names, which are in `3-0`): every variable of `data_vars` and every column of the
-  files read, per filetype, also columns without data. Status `ok`, `not in config` (not
-  uploaded), `not in files`, `no data`, `in some files`; number of files, files with data, values,
-  first and last date (UTC), first and last file; units of the config and the file header, the
-  unit looked up in `units.yaml` and where it is from, the units missing in `units.yaml`, and a note
-  when the config unit differs from the file header. Not for `-ICOSSEQ-`.
-  `data_vars` is a whitelist, so only `not in config` and `units_missing` count as 'to check';
-  `not in files`, `in some files`, `no data` and `units_note` are information.
+- `1-0_*_filescanner.csv`: new column `no_filetype_reason` says why a file has no filetype.
+- `1-1_*_filescanner_filetypes.csv`: every filetype of the config with its number of files and a status (`ok`, `no files`, `not valid in period`, `ignored`).
+- `1-2_*_filescanner_filetype_not_defined.csv`: files without filetype, one row per name pattern (digits as `#`), with reason, dates, folders and an example file.
+- `1-3_*_filescanner_skipped.csv`: files skipped because of their extension or name, with the reason.
+- `3-0`: new columns `filename` and `n_values`.
+- `3-1_*_varscanner_vars_coverage.csv`: every variable of `data_vars` and every column of the files read, per filetype, with status, counts, dates and units; only `not in config` and missing units count as 'to check', because `data_vars` is a whitelist.
 - `3-2_*_units_missing.csv` (was `3-4`): units not in `units.yaml`, one row per unit.
-- A run stopped with Ctrl+C (or another interrupt) ends with exit code 1 and logs it; before, it
-  logged exit code 0. Points that were sent but not confirmed by the database always give exit
-  code 2, also when the check after closing the connection did not run.
-- Removed `3-3` (variables not in the config) and `3-5` (units not in `units.yaml`, per variable):
-  both are rows and columns of `3-1`. `dataflow.local_run.units_report` now reads `3-1`.
-- Reports of a run now: `0-0` log, `0-1` HTML page (local tests), `1-0` files, `1-1` filetypes,
-  `1-2` files without filetype, `1-3` skipped files, `1-4` unreadable folders and files, `2-0` data
-  per file, `3-0` variables per file, `3-1` config vs files, `3-2` units not in `units.yaml`, `4-0`
-  failed files.
-- Log and console: the configs folder (`configs:`) after `output:`. Each found file is listed once in the log
-  ('Found file #n ... -> filetype'). Dry runs: the warning about units not in `units.yaml` says
-  "would be uploaded".
+- Removed `3-3` and `3-5`, their content is in `3-1`, and `dataflow.local_run.units_report` now reads `3-1`.
+- Report numbers now: `0-0` log, `0-1` HTML page, `0-2` jobs, `0-3` deletes, `1-0` to `1-4` files, `2-0` data per file, `3-0` to `3-2` variables and units, `4-0` failed files.
+- A run stopped with Ctrl+C ends with exit code 1, and points sent but not confirmed by the database give exit code 2.
+- The log and console show the configs folder instead of calling git, and each found file is logged once.
 
 Local tests:
 
-- `dataflow.local_run.scan_files_vars`: dry runs for one site or all sites (raw) and given or all
-  filegroups, first 50 rows of each file (`--nrows`), `--files-only` reads no file. One job per
-  filegroup and year: `-y` takes years, ranges, an open range (`-y 2020-`) or `all` (year folders
-  on the server), `-p` runs jobs in parallel. Output: one folder per call,
-  `runs/<site>/<datatype>/DF-<date-time>_<years>_<mode>/` (mode `files-only` or `dry-run`), with the
-  combined reports of all jobs (`dataflow.local_run.scan_combine`: `1-1`, `1-2`, `3-1`, `3-2` added
-  up over the years, the others stacked, a jobs table with links, the console lines of all jobs)
-  and one HTML page, and one folder per job inside it, `<filegroup>_<year>/`. The console shows one
-  line per job and the combined lists once. `--upload` / `--test-upload` upload with the same layout (all rows,
-  time resolution detected, a confirmation unless `--yes`; `--nrows` uploads only the first rows of
-  each file, e.g. for a test upload, not with `--upload --replace`; `-p` runs uploads in parallel), after a check of the database
-  (connection, bucket, retention). `--replace` first deletes, per filegroup, the whole range of the
-  call in the bucket (tags `site` and `filegroup`; all data without `-y` or with `-y all`, from a
-  year on with `-y 2020-`, else the years or month in UTC, `dataflow.local_run.batch_db`) and
-  lists the deletes in report `0-3`. Jobs come from the configs: sites and filegroups without a
-  configs folder are not scanned.
-- `dataflow.local_run.check_db`: series, points, first and last time per filegroup of a site in a
-  bucket (Flux, read only), and a marker point to test `--replace` in the test bucket. The README
-  describes the test.
-- `dataflow.local_run.report_html`: one HTML page per run folder, `0-1_<run id>_report.html`, with
-  all reports and the log, and a list of the variables not in the config (from `3-1`)
-  (navigation, filter and sort, 'Only to check', copy buttons, the new
-  variables as a `data_vars` draft, works offline). Written by `scan_files_vars` after each job,
-  or built for existing run folders.
-- `DataFlow` arguments (not on the CLI): `dir_out` (the run folder itself), `scan_only` (scan for
-  files and write reports `1-*`, read no file) and `detect_freq=False` (no time resolution detection, the `freq` tag is `data_raw_freq`;
-  only for dry runs, raises `RunError` with `ingest=True`). `scan_files_vars` uses all three.
+- `dataflow.local_run.scan_files_vars`: dry runs for one site or all sites and given or all filegroups, one job per filegroup and year, in parallel with `-p`, reading the first 50 rows of each file (`--nrows`), or no file with `--files-only`.
+- Each call writes one folder `runs/<site>/<datatype>/DF-<date-time>_<years>_<mode>/` with the combined reports of all jobs (`dataflow.local_run.scan_combine`), one HTML page and one folder per job.
+- Jobs come from the configs, so server folders of sites or filegroups without a configs folder are not scanned.
+- `--upload` and `--test-upload` run the same jobs as uploads after a check of the database, with a confirmation unless `--yes`, and `--nrows` limits the rows of test uploads.
+- `--replace` first deletes per filegroup the whole range of the call (all data, from a year on, or the given years or month in UTC) and lists the deletes in report `0-3` (`dataflow.local_run.batch_db`).
+- `dataflow.local_run.check_db`: series, points, first and last time per filegroup in a bucket, and a marker point to test `--replace`.
+- `dataflow.local_run.report_html`: one offline HTML page per run folder with all reports and the log, navigation, filter, sort and copy buttons.
+- The page explains in a `check` column why a row needs a look, and copies new variables as a `data_vars` draft with `measurement: XXX`.
+- New `DataFlow` arguments, not on the CLI: `dir_out` (the run folder), `scan_only` (read no file) and `detect_freq=False` (dry runs only).
 - `out_dataflow` in `dirs.yaml` (configs) is now the tests folder for all local runs.
 
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
