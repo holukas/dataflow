@@ -470,7 +470,11 @@ Local tests:
   combined reports of all jobs (`dataflow.local_run.scan_combine`: `1-1`, `1-2`, `3-1`, `3-2` added
   up over the years, the others stacked, a jobs table with links, the console lines of all jobs)
   and one HTML page, and one folder per job inside it, `<filegroup>_<year>/`. The console shows one
-  line per job and the combined lists once.
+  line per job and the combined lists once. `--upload` / `--test-upload` upload with the same layout (all rows,
+  time resolution detected, a confirmation unless `--yes`), after a check of the database
+  (connection, bucket, retention). `--replace` first deletes the data of each job in the bucket
+  (tags `site` and `filegroup`, the year or month in UTC, `dataflow.local_run.batch_db`) and lists
+  the deletes in report `0-3`.
 - `dataflow.local_run.report_html`: one HTML page per run folder, `0-1_<run id>_report.html`, with
   all reports and the log, and a list of the variables not in the config (from `3-1`)
   (navigation, filter and sort, 'Only to check', copy buttons, the new

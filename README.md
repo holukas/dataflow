@@ -264,6 +264,70 @@ The `dataflow` CLI ends with an exit code that cron and scripts can check:
 | `1` | The run could not start (missing config or source folder, problems in the filetype configs, site not in `dirs.yaml`, Windows path on Linux) or crashed |
 | `2` | The run finished, but files failed (report `4-0_*_failed_files.csv`) or database writes failed |
 
+## Checking new files and variables before uploading (scan script)
+
+`dataflow.local_run.scan_files_vars` checks what is defined in the configs and what not, without
+writing to the database. Run it from the repo root, with network access to the data:
+
+1. **Files and filetypes** (fast, reads no file): which files have no filetype config yet.
+
+   ```
+   uv run python -m dataflow.local_run.scan_files_vars ch-aws raw --all-filegroups -y 2020- -p 6 --files-only
+   ```
+
+2. **Variables**, after new filetypes are in the configs (or together with step 1, without
+   `--files-only`): which columns of the files are not in `data_vars` (not whitelisted, not
+   uploaded) and which units are not in `units.yaml`.
+
+   ```
+   uv run python -m dataflow.local_run.scan_files_vars ch-aws raw --all-filegroups -y 2020- -p 6
+   ```
+
+| Argument | Meaning |
+|---|---|
+| `ch-aws` / `all` | Site, or all sites in `filegroups/raw` of the configs (raw only) |
+| `raw` / `processed` | Datatype |
+| `10_meteo ...` / `--all-filegroups` | Filegroups, or all filegroups of the site in the configs |
+| `-y` | Years: `2026`, `2018 2020`, `2015-2026`, `2020-` (every year folder from 2020 on), `all`. One job per filegroup and year. Without `-y` the whole filegroup folder is one job |
+| `-m` | Month (with one year) |
+| `-p` | Jobs at the same time, 4 to 8 is useful (the network share is the limit) |
+| `--files-only` | Only scan for files and filetypes, read no file |
+| `--nrows` | Data rows read per file (default 50, `0` = all rows) |
+| `--dirconf` | Configs folder (default `F:\dev\poet\configs`) |
+| `--upload` | Upload to the bucket of the site (`<site>_<datatype>`), all rows, time resolution detected (the same as a normal run) |
+| `--test-upload` | Upload to the test bucket `a` |
+| `--replace` | With `--upload`/`--test-upload` and `-y`: before uploading, delete the data of each job (tags `site` and `filegroup`, its year or month in UTC) |
+| `--yes` | Upload without asking (otherwise the script asks for `yes`) |
+
+Uploads first check the database (connection, bucket, retention), then, with `--replace`,
+delete and only then read and upload files. Example, test bucket first:
+
+```
+uv run python -m dataflow.local_run.scan_files_vars ch-aws raw 10_meteo -y 2026 --test-upload --replace
+uv run python -m dataflow.local_run.scan_files_vars ch-aws raw --all-filegroups -y 2020- -p 2 --upload --replace
+```
+
+`--replace` makes a re-upload repeatable: afterwards the bucket holds exactly what the current
+configs produce for these years (no old series with other tags, e.g. old units). It refuses
+filegroups whose filetypes write another `filegroup` tag. If the upload fails after the delete,
+the years have a gap until the call is run again.
+
+Output, one folder per call (`out_dataflow` from `dirs.yaml`):
+
+```
+<out_dataflow>/runs/<site>/<datatype>/DF-<date-time>_<years>_<mode>/   mode: files-only, dry-run, (test-)upload[-replace]
+    0-1_*_report.html     start here: one page for all jobs (navigation, filter, copy buttons)
+    0-0, 0-2, 1-0 ... 3-2 the reports of all jobs combined (1-1, 1-2, 3-1, 3-2 added up over years)
+    <filegroup>_<year>/   one job: its log, reports and page
+```
+
+On the page: 'Files without filetype' (name patterns, to write a `filetype_id`), 'Filetypes of
+the config', 'Variables not in the config' (with 'Copy as data_vars draft'), 'Variables: config and
+files' and 'Units not in units.yaml'. `data_vars` is a whitelist, so variables of the config that
+are missing in some files are information, not errors. The time resolution of the files is not
+detected in a scan (faster). To rebuild the page of an existing job folder:
+`uv run python -m dataflow.local_run.report_html <job folder>`.
+
 ## Checking units before uploading (scan run)
 
 A unit that is not a key in `units.yaml` is uploaded with `units=-not-defined-`. When the unit is

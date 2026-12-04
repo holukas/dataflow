@@ -72,7 +72,10 @@ stacked, `0-2` jobs table with links, `0-0` console lines of all jobs) and one p
 `0-1_<id>_report.html`; inside it one folder per job, `<filegroup>_<year>/` (the `DataFlow`
 argument `dir_out`), with the log, the reports and the page of that job
 (`dataflow.local_run.report_html`, also callable on existing run folders: all reports and the log,
-navigation, filter/sort, copy buttons). Report `3-0` is only in the job folders. All local test output goes to
+navigation, filter/sort, copy buttons). Report `3-0` is only in the job folders. `--upload`/`--test-upload` run the same jobs as uploads (all rows,
+`detect_freq=True`, confirmation unless `--yes`), after `batch_db.prepare_upload` checked the
+database; `--replace` deletes per job before (predicate `site="<SITE>" AND filegroup="<fg>"`, its
+year/month in UTC, report `0-3`), refused when a filetype writes another `filegroup` tag. All local test output goes to
 `F:\Sync\luhk_work\dev-data\poet-data\dataflow-data\tests` (`out_dataflow` in `dirs.yaml`).
 `dir_out` (the run folder itself), `scan_only` (scan and write reports `1-*`, read no file) and
 `detect_freq=False` (skip the time resolution detection, dry runs only) are `DataFlow` arguments
