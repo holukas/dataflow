@@ -60,6 +60,24 @@ bucket instead of the real one, CLI `--test-upload`), `ingest` (set `False` to r
 scan/parse pipeline but skip the DB — no client is created and `dbconf.yaml` is not read; CLI
 `--dry-run`), and `nrows` (limit rows per file, not on the CLI).
 
+To check the server for files without filetype and variables not in the configs,
+`dataflow.local_run.scan_files_vars` runs one dry run (`ingest=False`) per site/filegroup (one site
+or `all` for raw, given or all filegroups; one job per filegroup and year, `-y 2020-` = year
+folders on the server from 2020 on, `-p` jobs in parallel; reads the first 50 rows of each file, `--nrows`;
+`--files-only` reads no file). Output: one folder per call,
+`<out_dataflow>/runs/<site>/<datatype>/DF-<date-time>_<years>_<mode>/` (mode `files-only` or
+`dry-run`, the same layout is meant for full uploads later), with the combined reports of all jobs
+(`dataflow.local_run.scan_combine`: `1-1`/`1-2`/`3-1`/`3-2` added up over years, the others
+stacked, `0-2` jobs table with links, `0-0` console lines of all jobs) and one page
+`0-1_<id>_report.html`; inside it one folder per job, `<filegroup>_<year>/` (the `DataFlow`
+argument `dir_out`), with the log, the reports and the page of that job
+(`dataflow.local_run.report_html`, also callable on existing run folders: all reports and the log,
+navigation, filter/sort, copy buttons). Report `3-0` is only in the job folders. All local test output goes to
+`F:\Sync\luhk_work\dev-data\poet-data\dataflow-data\tests` (`out_dataflow` in `dirs.yaml`).
+`dir_out` (the run folder itself), `scan_only` (scan and write reports `1-*`, read no file) and
+`detect_freq=False` (skip the time resolution detection, dry runs only) are `DataFlow` arguments
+that are not on the CLI; the scan uses all three.
+
 ## Configuration lives OUTSIDE this repo
 
 Configs are **not** in this repository. They live in a separate `configs` repo
@@ -73,12 +91,15 @@ path is passed as the `dirconf` CLI arg. `dataflow` reads, from `dirconf`:
   filetype config, or, if that is `false`, the unit from the file header (`-not-given-` for files
   without a units row). **Units not present as a key get `units=-not-defined-` and are still
   uploaded** (the comment in `units.yaml` says "ignored", which is not true; whether to skip them is
-  still open, issue #14). Reports `3-4_*`/`3-5_*` of each run and `dataflow.local_run.units_report`
+  still open, issue #14). Report `3-2_*` (per unit) and the `units_missing` column of `3-1_*` (per variable) of each run, and `dataflow.local_run.units_report`
   (`common/unitsreport.py`) list them.
 - `dirs.yaml` — base source dirs keyed by `<datatype>_<access>` (e.g. `raw_server`, `raw_mount`,
   `processed_local`), output dirs (`out_dataflow`, `out_dataflow_mount`), and per-site subfolder
   names (e.g. `ch-dav: CH-DAV_Davos`). The full source path is `<datatype>_<access>` base +
-  site subfolder + filegroup (+ optional `/YEAR/MM`).
+  site subfolder + filegroup (+ optional `/YEAR/MM`). Run output goes to `<out dir>/runs`
+  (`_set_outdir`: `out_dataflow_mount` for `mount`, else `out_dataflow`); `units_report` reads
+  `out_dataflow` + `runs` by default. The `runs` is always appended, so an out dir that already
+  ends in `runs` gives `runs/runs`.
 
 Database credentials are read from `<dirconf>_secret/dbconf.yaml` — i.e. a **sibling folder** with
 `_secret` appended to the dirconf path (so locally `F:\dev\poet\configs_secret\dbconf.yaml`), kept
@@ -133,9 +154,11 @@ whole job). Stages:
    `config_filetype` by matching filename pattern AND parseable filedate AND the filetype's valid
    date range. Files with no match get `-not-defined-`. Applies `filelimit` (stops the walk) and
    `newestfiles` (newest determined by file **mtime** since v0.9.0). Writes several CSV reports to the run output
-   dir (`1-0_*` all files, `1-1_*` files with a filetype, `1-2_*` undefined, `1-3_*` ignored,
-   `1-4_*` folders/files that could not be read, only if there are any).
-   The destination DB bucket is `<site>_<datatype>` (or `a` for test uploads).
+   dir (`1-0_*` all files with their filetype, `-not-defined-` or `...-IGNORE`, and
+   `no_filetype_reason` from `_detect_filetype`; `1-1_*` every filetype of the config with its
+   number of files and status (`filetypes_table`); `1-2_*` files without filetype, one row per name
+   pattern (`no_filetype_table`, digits as `#`); `1-3_*` files skipped by extension or name
+   (`FileScanner.skipped`); `1-4_*` folders/files that could not be read, only if there are any).   The destination DB bucket is `<site>_<datatype>` (or `a` for test uploads).
    Rules that keep Windows (dev) and gl-calcs (prod) runs the same:
    - Filename patterns (`filetype_id`, `ignored_strings`, `*.yaml` configs) use
      `fnmatch.fnmatchcase`, i.e. **case-sensitive on both systems** (`fnmatch.fnmatch` ignores case
@@ -155,7 +178,10 @@ whole job). Stages:
 3. **VarScanner** (`DataFlow._varscanner`) — for each matched file: read it via `FileTypeReader`,
    format/clean it, then loop over its columns building the line protocol of each variable
    (`_line_protocol`) and writing it to InfluxDB via the batching `write_api`. Produces CSV reports `2-0_*` (per-file data
-   details) and `3-*` (per-variable info, unique vars, vars not "greenlit").
+   details) and `3-*` (`3-0` per variable and file, `3-2` units not in `units.yaml`, one row per
+   unit, `3-1` config vs files per filetype (also vars not "greenlit" and, per variable, units not
+   in `units.yaml`) via `coverage_table` from `_column_rows`, every column of every file read,
+   also empty ones, not for `-ICOSSEQ-`).
 
 4. **FileTypeReader** (`dataflow/filetypereader/filetypereader.py`) — wraps `pd.read_csv`. Tries the
    **c engine** first (about 4× faster, `low_memory=False` so dtypes are inferred from the whole
@@ -184,7 +210,9 @@ whole job). Stages:
 
 ### Key concepts when modifying behavior
 
-- **"greenlit" variables**: only variables defined in the filetype's `data_vars` are uploaded;
+- **"greenlit" variables**: `data_vars` is a **whitelist** (allowed variables for the filetype's
+  valid period), not the set of columns every file has; files of one filetype gain and lose
+  columns over time. Only variables defined in the filetype's `data_vars` are uploaded;
   `create_varentry` marks others `-not-greenlit-` and they are reported but skipped. Variable names
   and units are mapped to a standardized naming convention (`field` and `units` via `units.yaml`).
 

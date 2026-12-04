@@ -22,7 +22,7 @@ EddyPro files). The console now shows only what is needed to follow a run, the l
   every found file with its filetype, one line per uploaded variable (raw name, field, units,
   measurement, number of values), one line per file with the variables without data. Variables
   that are not in the config are no longer listed one by one, they are in report
-  `3-3_*_varscanner_vars_not_greenlit.csv`. The logger name (run id) is no longer repeated on
+  `3-1_*_varscanner_vars_coverage.csv`. The logger name (run id) is no longer repeated on
   every line.
 - Removed `dataflow.common.logblocks` (blank lines and spacer lines).
 - No change to what is uploaded and no change to the CSV reports (`1-*`, `2-*`, `3-*`).
@@ -98,12 +98,13 @@ between two uploads of the same data creates a second series with the same times
   not for short files.
 - **Units missing in `units.yaml`:** a unit that is not a key in `units.yaml` gets
   `units=-not-defined-` and is still uploaded (the upload behavior is unchanged for now). Each run,
-  also a dry run (`ingest=False`), now writes two reports when this happens:
-  `3-4_<run_id>_units_missing.csv` (one row per unit: source of the unit, i.e. filetype config or
+  also a dry run (`ingest=False`), now reports this:
+  `3-2_<run_id>_units_missing.csv` (one row per unit: source of the unit, i.e. filetype config or
   file header, number of variables, all variable names, sites, filegroups, filetypes, measurements,
-  period, an example file and what to fix) and `3-5_<run_id>_units_missing_vars.csv` (one row per
-  variable). The console summary lists the missing units with the number of variables.
-- **New helper `dataflow.local_run.units_report`**: combines the `3-5_*` reports of all runs below
+  period, an example file and what to fix) and column `units_missing` of
+  `3-1_<run_id>_varscanner_vars_coverage.csv` (one row per variable). The console summary lists
+  the missing units with the number of variables.
+- **New helper `dataflow.local_run.units_report`**: combines the `3-1_*` reports of all runs below
   the runs folder into one table per unit and one per variable, and checks the `units:` of all
   filetype configs against `units.yaml` without reading data files:
   `uv run python -m dataflow.local_run.units_report --dirconf F:\dev\poet\configs`. On the configs
@@ -275,7 +276,7 @@ real files), and dry runs (`ingest=False`) of 3 filegroups with broken files.
 ### New CLI options `--dry-run` and `--test-upload`
 
 - `--dry-run`: scans and reads all files and writes all reports (e.g. the missing-units reports
-  `3-4_*`/`3-5_*`), but writes nothing to the database. Before, a run without upload was only
+  `3-1_*`/`3-2_*`), but writes nothing to the database. Before, a run without upload was only
   possible with `local_run.py` (`ingest=False`). Use it to test a new version on gl-calcs with the
   cronjob arguments, and for the units scan of all sites on gl-calcs.
 - `--test-upload`: uploads to the test bucket `a` (as `testupload=True` in `local_run.py`).
@@ -417,6 +418,68 @@ filename. This was right only for formats with exactly one `%Y` (4 digits for 2 
   (`data_headerrows: false`). For these files the column names come from the order of `data_vars`,
   and the `data_vars` built from `data_vars_from` / `data_vars_select` do not keep the column order
   of the file. Today only files with header rows use `data_vars_from`.
+
+### What is defined and what not: new reports, scan script and HTML page for local tests
+
+Report `3-3` had one row per variable and file, without the filename, and ten columns that only
+said `-not-greenlit-`. Variables without data were not listed, and nothing showed the variables of
+the config that are missing in the files (in `dataflow.main`, `dataflow.filescanner.filescanner`,
+`dataflow.common.unitsreport`, new `dataflow.local_run.scan_files_vars` and
+`dataflow.local_run.report_html`).
+
+Reports of a run (folder and names as before):
+
+- `1-0_*_filescanner.csv`: new column `no_filetype_reason`: no `filetype_id` matches the name, or
+  the filetypes whose `filetype_id` matches and why they do not fit (filedate outside the valid
+  range, no filedate from the format, not in a `Level-0` folder).
+- `1-1_*_filescanner_filetypes.csv` (was: files with filetype, which are in `1-0`): every filetype
+  of the config with the number of files it matched and a status (`ok`, `no files`, `not valid in
+  period`, `ignored`).
+- `1-2_*_filescanner_filetype_not_defined.csv`: files without filetype, one row per name pattern
+  (every digit as `#`) with number of files, reason, first and last mtime, folders and an example
+  file, to write the `filetype_id` of a new filetype. The files themselves are in `1-0`.
+- `1-3_*_filescanner_skipped.csv` (was: files of ignored filetypes, which are in `1-0`): files
+  skipped because of their extension or name, with the reason.
+- `3-0`: two new columns, `filename` and `n_values`.
+- `3-1_*_varscanner_vars_coverage.csv` (was: unique variable names, which are in `3-0`): every variable of `data_vars` and every column of the
+  files read, per filetype, also columns without data. Status `ok`, `not in config` (not
+  uploaded), `not in files`, `no data`, `in some files`; number of files, files with data, values,
+  first and last date (UTC), first and last file; units of the config and the file header, the
+  unit looked up in `units.yaml` and where it is from, the units missing in `units.yaml`, and a note
+  when the config unit differs from the file header. Not for `-ICOSSEQ-`.
+  `data_vars` is a whitelist, so only `not in config` and `units_missing` count as 'to check';
+  `not in files`, `in some files`, `no data` and `units_note` are information.
+- `3-2_*_units_missing.csv` (was `3-4`): units not in `units.yaml`, one row per unit.
+- Removed `3-3` (variables not in the config) and `3-5` (units not in `units.yaml`, per variable):
+  both are rows and columns of `3-1`. `dataflow.local_run.units_report` now reads `3-1`.
+- Reports of a run now: `0-0` log, `0-1` HTML page (local tests), `1-0` files, `1-1` filetypes,
+  `1-2` files without filetype, `1-3` skipped files, `1-4` unreadable folders and files, `2-0` data
+  per file, `3-0` variables per file, `3-1` config vs files, `3-2` units not in `units.yaml`, `4-0`
+  failed files.
+- Log and console: the configs folder (`configs:`) after `output:`. Each found file is listed once in the log
+  ('Found file #n ... -> filetype'). Dry runs: the warning about units not in `units.yaml` says
+  "would be uploaded".
+
+Local tests:
+
+- `dataflow.local_run.scan_files_vars`: dry runs for one site or all sites (raw) and given or all
+  filegroups, first 50 rows of each file (`--nrows`), `--files-only` reads no file. One job per
+  filegroup and year: `-y` takes years, ranges, an open range (`-y 2020-`) or `all` (year folders
+  on the server), `-p` runs jobs in parallel. Output: one folder per call,
+  `runs/<site>/<datatype>/DF-<date-time>_<years>_<mode>/` (mode `files-only` or `dry-run`), with the
+  combined reports of all jobs (`dataflow.local_run.scan_combine`: `1-1`, `1-2`, `3-1`, `3-2` added
+  up over the years, the others stacked, a jobs table with links, the console lines of all jobs)
+  and one HTML page, and one folder per job inside it, `<filegroup>_<year>/`. The console shows one
+  line per job and the combined lists once.
+- `dataflow.local_run.report_html`: one HTML page per run folder, `0-1_<run id>_report.html`, with
+  all reports and the log, and a list of the variables not in the config (from `3-1`)
+  (navigation, filter and sort, 'Only to check', copy buttons, the new
+  variables as a `data_vars` draft, works offline). Written by `scan_files_vars` after each job,
+  or built for existing run folders.
+- `DataFlow` arguments (not on the CLI): `dir_out` (the run folder itself), `scan_only` (scan for
+  files and write reports `1-*`, read no file) and `detect_freq=False` (no time resolution detection, the `freq` tag is `data_raw_freq`;
+  only for dry runs, raises `RunError` with `ingest=True`). `scan_files_vars` uses all three.
+- `out_dataflow` in `dirs.yaml` (configs) is now the tests folder for all local runs.
 
 ### Planned: fixes from the code audit (open issues, milestone v1.0.0)
 
