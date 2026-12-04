@@ -278,6 +278,11 @@ whole job). Stages:
   writing: before each write, `_wait_for_writes` waits while more than `_MAX_UNCONFIRMED_POINTS`
   points are unconfirmed (else the queue grew to minutes of writes and `close()` dropped its end
   after `max_close_wait`); no confirmation for `_MAX_WRITE_STALL` s also sets `stop_uploads`.
+  After closing (not after Ctrl+C), `_check_db` counts in the database the points of every series
+  the run wrote (`common/dbcheck.py`: `SentSeries` keeps the line head and timestamps per
+  variable, one Flux `count()` per bucket over the run's time range, own client with a long
+  timeout) and writes report `4-1_*_db_check.csv`; fewer points in the database than different
+  timestamps sent, or a failed check, give exit code 2.
 - **Per-variable loop performance**: collect report rows in lists (`_varscanner_rows`,
   `_filedata_details_rows`) and build the DataFrames once in `_store_info_csv`; never grow a
   DataFrame with `pd.concat` per row. Keep `multiply(gain)`/`add(offset)` even for 1/0: they make

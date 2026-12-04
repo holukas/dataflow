@@ -61,6 +61,7 @@ always 0 (in `dataflow.main`, `dataflow.common.logger`, `dataflow.local_run.call
   points are not yet confirmed by the database, so the queue at the end is written within
   `max_close_wait`. Uploads stop when nothing is confirmed for 15 min.
 - Uploads send 50,000 points per write request instead of 5,000 (faster), new option `--batch-size` (CLI and `scan_files_vars`).
+- After an upload, the points of every written series are counted in the database and compared with the points sent (report `4-1_*_db_check.csv`, exit code 2 if points are missing).
 - **Uploads stop when the database cannot be reached** or rejects all writes (no connection, wrong
   token, missing bucket, server error): the remaining files are not processed (listed as "not
   processed", exit code 2). Before, each file waited minutes for retries. Write errors that concern
@@ -435,7 +436,7 @@ Reports of a run:
 - `3-1_*_varscanner_vars_coverage.csv`: every variable of `data_vars` and every column of the files read, per filetype, with status, counts, dates and units; only `not in config` and missing units count as 'to check', because `data_vars` is a whitelist.
 - `3-2_*_units_missing.csv` (was `3-4`): units not in `units.yaml`, one row per unit.
 - Removed `3-3` and `3-5`, their content is in `3-1`, and `dataflow.local_run.units_report` now reads `3-1`.
-- Report numbers now: `0-0` log, `0-1` HTML page, `0-2` jobs, `0-3` deletes, `1-0` to `1-4` files, `2-0` data per file, `3-0` to `3-2` variables and units, `4-0` failed files.
+- Report numbers now: `0-0` log, `0-1` HTML page, `0-2` jobs, `0-3` deletes, `1-0` to `1-4` files, `2-0` data per file, `3-0` to `3-2` variables and units, `4-0` failed files, `4-1` database check.
 - A run stopped with Ctrl+C ends with exit code 1, and points sent but not confirmed by the database give exit code 2.
 - The log and console show the configs folder instead of calling git, and each found file is logged once.
 

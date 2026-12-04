@@ -264,7 +264,13 @@ The `dataflow` CLI ends with an exit code that cron and scripts can check:
 |---|---|
 | `0` | All files were processed (skipped files, e.g. 0 bytes, are not errors) |
 | `1` | The run could not start (missing config or source folder, problems in the filetype configs, site not in `dirs.yaml`, Windows path on Linux) or crashed |
-| `2` | The run finished, but files failed (report `4-0_*_failed_files.csv`) or database writes failed |
+| `2` | The run finished, but files failed (report `4-0_*_failed_files.csv`), database writes failed, or points are missing in the database (report `4-1_*_db_check.csv`) |
+
+After an upload, `dataflow` counts the points of every series it wrote in the database (from the first
+to the last timestamp of the run) and compares them with the points it sent. Report
+`4-1_*_db_check.csv` lists each series with `points_sent`, `points_in_db` and `missing`; the summary
+says `database check: all ... points of ... series found` or how many are missing. The database
+may hold more points than were sent (older uploads of the same series in that range), not fewer.
 
 ## Checking new files and variables before uploading (scan script)
 

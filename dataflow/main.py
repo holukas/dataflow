@@ -41,7 +41,7 @@ try:
     from .filetypereader.funcs import get_conf_filetypes, read_configfile, remove_unnamed_cols, \
         rename_unnamed_units, add_units_row, remove_index_duplicates, sort_timestamp, sanitize_data, \
         remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols, ORIG_TIMESTAMP_COLS, ConfigError
-    from .common import logger, cli, unitsreport
+    from .common import logger, cli, unitsreport, dbcheck
     from .common.times import make_run_id, DetectFrequency, add_timezone_to_timestamp
     from .rawfuncs import ch_cha, ch_fru, common
     from .filetypereader.special_format_alternating import special_format_alternating
@@ -53,7 +53,7 @@ except ImportError:
     from dataflow.filetypereader.funcs import get_conf_filetypes, read_configfile, remove_unnamed_cols, \
         rename_unnamed_units, add_units_row, remove_index_duplicates, sort_timestamp, sanitize_data, \
         remove_bad_data_rows, remove_orig_timestamp_cols, combine_duplicate_cols, ORIG_TIMESTAMP_COLS, ConfigError
-    from common import logger, cli, unitsreport
+    from common import logger, cli, unitsreport, dbcheck
     from common.times import make_run_id, DetectFrequency, add_timezone_to_timestamp
     from rawfuncs import ch_cha, ch_fru, common
     from filetypereader.special_format_alternating import special_format_alternating
@@ -499,6 +499,9 @@ class DataFlow:
         self._write_lock = threading.Lock()
         self.writes = dict(points_sent=0, points_ok=0, points_failed=0, batches_failed=0,
                            errors=[], stop_uploads=False, wait_s=0.0)
+        # Series and timestamps written, counted in the database after the upload (report 4-1)
+        self._sent = dbcheck.SentSeries()
+        self.dbcheck = dict(ran=False, series=0, points=0, series_missing=0, points_missing=0, error='')
 
         self.exit_code = EXIT_OK  # Set at the end of run(), returned by the CLI
         self.run()
@@ -541,7 +544,7 @@ class DataFlow:
         # Points sent but neither written nor failed (e.g. the check after closing did not run)
         unconfirmed = w['points_sent'] - w['points_ok'] - w['points_failed']
         if self.stats['files_failed'] or self.stats['files_not_processed'] or w['points_failed'] \
-                or unconfirmed > 0 or self.unreadable:
+                or unconfirmed > 0 or self.unreadable or self.dbcheck['points_missing'] or self.dbcheck['error']:
             return EXIT_PARTIAL
         return EXIT_OK
 
@@ -653,6 +656,7 @@ class DataFlow:
         lib_logger.propagate = False
 
         write_api = self._open_write_api() if self.ingest else None
+        loop_done = False
         try:
             n_files = len(self.filescanner_filetypes_df)
             for file_num, (file_ix, file_info) in enumerate(self.filescanner_filetypes_df.iterrows(), start=1):
@@ -678,6 +682,7 @@ class DataFlow:
                     if self.ingest:
                         self.log.debug(f"{tag} Variables of this file that were written before the "
                                        f"error stay in the database.")
+            loop_done = True
         finally:
             # Write the remaining batches. close() waits at most 'max_close_wait' (5 min)
             # for batches that are still retrying, then drops them without a callback.
@@ -692,6 +697,9 @@ class DataFlow:
             finally:
                 if self.ingest:
                     self._check_run_writes()
+            # Not after an interruption (e.g. Ctrl+C), the exception goes on
+            if loop_done and self.ingest and len(self._sent):
+                self._check_db()
             for h in lib_handlers:
                 lib_logger.removeHandler(h)
             lib_logger.propagate = lib_propagate
@@ -793,6 +801,26 @@ class DataFlow:
             success_callback=self._on_write_success,
             error_callback=self._on_write_error,
             retry_callback=self._on_write_retry)
+
+    def _check_db(self) -> None:
+        """Count the points of every written series in the database (report 4-1), see
+        common/dbcheck.py. Own client with a long timeout: a count over a year of data can take
+        longer than the 60 s of the upload client."""
+        self.log.debug(f"Database check: counting the points of {len(self._sent)} series ...")
+        t0 = time.perf_counter()
+        try:
+            with InfluxDBClient(url=self.conf_db['url'], token=self.conf_db['token'], org=self.conf_db['org'],
+                                timeout=900_000) as client:
+                df, totals = dbcheck.check(client, self._sent)
+        except Exception as e:
+            self.dbcheck.update(ran=True, error=f"{type(e).__name__}: {e}")
+            self.log.debug(f"Database check failed:\n{traceback.format_exc()}")
+            return
+        self.dbcheck.update(ran=True, **totals)
+        df.to_csv(self.dir_out_run / f"4-1_{self.run_id}_db_check.csv", index=False)
+        self.log.debug(f"Database check: {totals} ({time.perf_counter() - t0:.1f} s)")
+        for r in df.loc[df['missing'] > 0].head(20).itertuples():
+            self.log.debug(f"  missing {r.missing} of {r.points_sent}: {r.measurement} {r.field} {r.tags}")
 
     @staticmethod
     def _count_points(data) -> int:
@@ -1237,6 +1265,8 @@ class DataFlow:
                             with self._write_lock:
                                 self.writes['points_sent'] += len(lines)
                             write_api.write(newvar['db_bucket'], record=lines, write_precision='s')
+                            self._sent.add(newvar['db_bucket'], lines, vardata.index,
+                                           per_row_tags=any(isinstance(v, pd.Series) for v in tagvalues.values()))
                     filestats['uploaded'] += 1
                     n_values = len(vardata)
                 else:
@@ -2145,6 +2175,14 @@ class DataFlow:
         if self.ingest and w['points_sent']:
             self.log.info(f"  database: {w['points_ok']} of {w['points_sent']} points written"
                           + (f", {w['points_failed']} FAILED" if w['points_failed'] else ""))
+        c = self.dbcheck
+        if c['error']:
+            self.log.error(f"Database check failed: {c['error']}")
+        elif c['ran'] and c['points_missing']:
+            self.log.error(f"Database check: {c['points_missing']} points of {c['series_missing']} series are "
+                           f"NOT in the database (see 4-1_*_db_check.csv)")
+        elif c['ran']:
+            self.log.info(f"  database check: all {c['points']} points of {c['series']} series found")
         if w['points_failed']:
             _b = "1 batch" if w['batches_failed'] == 1 else f"{w['batches_failed']} batches"
             self.log.error(f"Database writes failed ({_b}), "
