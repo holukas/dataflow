@@ -29,8 +29,9 @@ SECTIONS = [
          copy=['run_folder', 'error'], empty="No jobs.", problem=('exit_code', ['0'])),
     dict(prefix='0-3', id='deleted', group='check', title='Deleted before the upload (--replace)',
          needs_read=False, optional=True,
-         text="Data deleted in the database before the upload: per job its bucket, the tags site and filegroup, "
-              "and its year (or month) in UTC. 'not run' or 'FAILED': no file was uploaded.",
+         text="Data deleted in the database before the upload: per filegroup its bucket, the tags site and "
+              "filegroup, and the range of the call in UTC (1970 .. 2099: all data). 'not run' or 'FAILED': no "
+              "file was uploaded.",
          copy=['predicate'], empty="Nothing deleted.", problem=('status', ['deleted'])),
     dict(prefix='1-2', id='no-filetype', group='check', title='Files without filetype', needs_read=False,
          text="Files that no filetype config matches, one row per name pattern (every digit as #). "
@@ -94,6 +95,15 @@ SECTIONS = [
               "greenlit False: not in the config.",
          copy=['raw_varname', 'field', 'units', 'filename'], empty="No variables."),
 ]
+
+
+# Text of the 'check' column, per column that makes a row 'to check' ({} is the value)
+_CHECK_TEXT = {
+    'status': "{}",
+    'units_missing': "unit not in units.yaml: {}",
+    'units_note': "{}",
+    'exit_code': "exit code {}",
+}
 
 
 def _read_csv(path: Path) -> tuple[list, list]:
@@ -193,8 +203,18 @@ def build_report(run_folder: Path, info_extra: dict = None, omit: tuple = ()) ->
             col, ok_values, *note_cols = s['problem']
             ci = columns.index(col) if col in columns else None
             nis = [columns.index(n) for n in note_cols if n in columns]
-            problems = [i for i, r in enumerate(rows)
-                        if (ci is not None and r[ci] not in ok_values) or any(r[n] for n in nis)]
+            # Why a row needs a look, as the first column 'check' (only on the page, not in the CSV)
+            reasons = []
+            for r in rows:
+                why = []
+                if ci is not None and r[ci] not in ok_values:
+                    why.append(_CHECK_TEXT.get(col, f"{col}: {{}}").format(r[ci]))
+                why += [_CHECK_TEXT.get(columns[n], f"{columns[n]}: {{}}").format(r[n]) for n in nis if r[n]]
+                reasons.append('; '.join(why))
+            problems = [i for i, why in enumerate(reasons) if why]
+            if problems:  # No empty column when all is fine
+                columns = ['check'] + columns
+                rows = [[why] + r for why, r in zip(reasons, rows)]
         n_check = len(problems) if problems is not None else len(rows)
         if info['scan_only'] and s['needs_read']:
             status = 'skipped'  # Files were not read, so the report does not exist
@@ -590,6 +610,7 @@ function cellHtml(s, v, i) {
   if (/^-not-[a-z-]+-$/.test(v)) inner = `<span class="pill warn">${esc(v)}</span>`;
   else if (col === 'status' && v) inner = `<span class="pill ${v === 'ok' ? 'ok' : (v === 'not valid in period' || v === 'ignored') ? 'muted' : 'warn'}">${esc(v)}</span>`;
   else if (col === 'units_note' && v) inner = `<span class="pill warn">${esc(v)}</span>`;
+  else if (col === 'check') inner = v ? `<span class="pill warn">${esc(v)}</span>` : '';
   else if (col === 'in_config') inner = `<span class="pill ${v === 'True' ? 'ok' : 'warn'}">${v === 'True' ? 'yes' : 'no'}</span>`;
   else if (v === 'False' && col === 'greenlit') inner = '<span class="pill muted">False</span>';
   else if (col === 'report' && v) return `<td><a class="link" href="${esc(v)}">open page</a></td>`;
@@ -637,11 +658,11 @@ function yamlDraft(s) {
     const name = r[c('raw_varname')];
     if (r[c('config_filetype')] !== ft) {
       ft = r[c('config_filetype')];
-      lines.push(`# ${ft}: add below 'data_vars:'. Set 'field' by the naming convention and add`,
-                 `# 'measurement:' (required, the config check stops the run without it).`);
+      lines.push(`# ${ft}: add below 'data_vars:'. Set 'field' by the naming convention and`,
+                 `# replace 'XXX' (otherwise the variable is uploaded to measurement XXX).`);
     }
     if (seen.has(ft + name)) continue; seen.add(ft + name);
-    lines.push(`    ${name}: { field: ${name}, units: false }  # file header units: ${r[c('units_header')]}, from ${r[c('first_date')].slice(0, 10) || '?'}`);
+    lines.push(`    ${name}: { field: ${name}, units: false, measurement: XXX }  # file header units: ${r[c('units_header')]}, from ${r[c('first_date')].slice(0, 10) || '?'}`);
   }
   return lines.join('\n');
 }
