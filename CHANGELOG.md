@@ -216,14 +216,15 @@ round (in `dataflow.filescanner.filescanner`, `dataflow.main.DataFlow._filescann
   message. Such folders, and files whose size and date cannot be read, are now shown as warnings,
   listed in the new report `1-4_<run_id>_filescanner_unreadable.csv`, and the run ends with exit
   code 2.
-- **File modification times are Swiss time on both systems**
+- **File modification times are in UTC+1 (CET, no summer time) on both systems**
   ([#35](https://github.com/holukas/dataflow/issues/35)): the column `filemtime` (reports `1-*`)
   and the filedate of filetypes with `filetype_dateparser: false` (e.g. the METEOSCREENINGTOOL and
-  EddyPro Level-0 files) used the time zone of the computer. They now always use `Europe/Zurich`
-  (CET/CEST), so a server in UTC gives the same times and filetypes as a Windows run. Nothing
-  changes on a computer that already uses Swiss time. `-n NEWESTFILES` now sorts by the exact
-  time instead of the text, so in the hour when daylight saving time ends (the clock shows
-  02:00-03:00 twice) the newer file is kept.
+  EddyPro Level-0 files) used the time zone of the computer. They now always use a fixed UTC+1,
+  the same convention as the timestamps of all data files (`data_timestamp_timezone_offset_to_utc_hours: 1`),
+  so a server in UTC gives the same times and filetypes as a Windows run, and no time zone database
+  is needed. In summer, `filemtime` is one hour earlier than the clock of a computer in Swiss time
+  (CEST). `-n NEWESTFILES` now sorts by the exact time instead of the text, so in the hour when
+  daylight saving time ends (the clock shows 02:00-03:00 twice) the newer file is kept.
 - **Faster file scanning** ([#43](https://github.com/holukas/dataflow/issues/43),
   [#44](https://github.com/holukas/dataflow/issues/44)): the size and date of a file are read
   with the folder listing (`os.scandir`), on Windows without an extra request per file to the

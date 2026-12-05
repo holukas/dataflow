@@ -175,8 +175,9 @@ whole job). Stages:
    - Folders and files are walked in **sorted order** (by name in `_walk`; links to folders are not
      followed, like `os.walk`), and `newestfiles` breaks mtime ties (same second) by filename and
      path (stable sort), because the listing order depends on the file system.
-   - File mtimes (`filemtime`, and the filedate for `filetype_dateparser: false`) are in
-     `Europe/Zurich` (`MTIME_TZ`), not the system time zone; `newestfiles` sorts by epoch seconds.
+   - File mtimes (`filemtime`, and the filedate for `filetype_dateparser: false`) are in fixed
+     UTC+1 (`MTIME_TZ`, CET without summer time, the same convention as all data timestamps), not
+     the system time zone, so no time zone database is needed; `newestfiles` sorts by epoch seconds.
    - `.gz` files are skipped unless their name matches a `filetype_id` (gzip filetypes,
      `filetype_gzip: true`).
    - Files with the same name in different folders are all processed (deduped by full path in

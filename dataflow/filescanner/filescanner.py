@@ -8,7 +8,6 @@ import os
 import pathlib
 import re
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 from numpy import arange
@@ -21,10 +20,11 @@ except ImportError:
     from filetypereader.funcs import filedate_length
 
 # Time zone of the file modification times (column 'filemtime', and the filedate of filetypes
-# with 'filetype_dateparser: false'). Fixed, so that a run on gl-calcs gives the same times as a
-# run on Windows, whatever time zone the server uses. Windows has no time zone database, there
-# it comes from the 'tzdata' package (a dependency of pandas on Windows).
-MTIME_TZ = ZoneInfo('Europe/Zurich')
+# with 'filetype_dateparser: false'): fixed UTC+1 (CET, never summer time), the same convention
+# as the timestamps of all data files (data_timestamp_timezone_offset_to_utc_hours: 1). Fixed, so
+# that a run on gl-calcs gives the same times as a run on Windows, whatever time zone the server
+# uses, and no time zone database is needed. (Before: Europe/Zurich, i.e. CEST in summer.)
+MTIME_TZ = dt.timezone(dt.timedelta(hours=1))
 
 # Folder names that give the filedate for 'filetype_dateparser: get_from_filepath', '.../YYYY/MM/file'
 PATTERN_MONTH = re.compile('^(0[1-9]|1[012])$')
